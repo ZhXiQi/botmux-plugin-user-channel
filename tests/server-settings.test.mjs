@@ -90,6 +90,7 @@ test("HTTP host service enforces fail-closed Bearer auth, rejects cross-origin, 
   await new Promise((res) => noTok.server.listen(0, "127.0.0.1", res));
   t.after(async () => {
     await noTok.stopService();
+    noTok.server.closeAllConnections?.();
     await new Promise((res) => noTok.server.close(res));
   });
   const baseNoTok = `http://127.0.0.1:${noTok.server.address().port}`;
@@ -124,6 +125,7 @@ test("HTTP host service enforces fail-closed Bearer auth, rejects cross-origin, 
   await new Promise((res) => srv.server.listen(0, "127.0.0.1", res));
   t.after(async () => {
     await srv.stopService();
+    srv.server.closeAllConnections?.();
     await new Promise((res) => srv.server.close(res));
   });
   const base = `http://127.0.0.1:${srv.server.address().port}`;

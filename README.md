@@ -1,4 +1,4 @@
-# User Channel — Botmux 社区插件（v0.1.0）
+# User Channel — Botmux 社区插件（v0.1.1）
 
 以**你本人的飞书 / Lark 身份**实时读取消息流、按有序规则唤醒对应的 Botmux Headless Agent，并以**本人身份**回复或原地改写原生 Markdown 富文本结果（附带 `OnIt` / Agent 徽章 / `DONE` 表情生命周期）。
 

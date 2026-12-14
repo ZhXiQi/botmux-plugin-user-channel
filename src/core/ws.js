@@ -144,6 +144,9 @@ export function connectWebSocket(
       close: [],
       error: [],
     };
+    const pendingMessages = [];
+    let closedAfterHandshake = false;
+    let pendingError = null;
 
     const socket = isWss
       ? tls.connect({ host, port, servername: host })
@@ -158,6 +161,18 @@ export function connectWebSocket(
     }, timeoutMs);
 
     const emit = (name, arg) => {
+      if (name === "message" && handlers.message.length === 0) {
+        pendingMessages.push(arg);
+        return;
+      }
+      if (name === "close" && handlers.close.length === 0) {
+        closedAfterHandshake = true;
+        return;
+      }
+      if (name === "error" && handlers.error.length === 0) {
+        pendingError = arg;
+        return;
+      }
       for (const fn of handlers[name]) {
         try {
           fn(arg);
@@ -175,7 +190,33 @@ export function connectWebSocket(
         socket.write(buildFrame(opcode, payload, { mask: true }));
       },
       on(event, fn) {
-        if (handlers[event]) handlers[event].push(fn);
+        if (!handlers[event]) return;
+        handlers[event].push(fn);
+        if (event === "message" && pendingMessages.length > 0) {
+          const queued = pendingMessages.splice(0, pendingMessages.length);
+          for (const msg of queued) {
+            try {
+              fn(msg);
+            } catch {
+              // Listener exceptions are isolated.
+            }
+          }
+        } else if (event === "error" && pendingError !== null) {
+          const err = pendingError;
+          pendingError = null;
+          try {
+            fn(err);
+          } catch {
+            // Listener exceptions are isolated.
+          }
+        } else if (event === "close" && closedAfterHandshake) {
+          closedAfterHandshake = false;
+          try {
+            fn();
+          } catch {
+            // Listener exceptions are isolated.
+          }
+        }
       },
       close() {
         try {

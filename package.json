@@ -1,6 +1,6 @@
 {
   "name": "@yeyitech/botmux-plugin-user-channel",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Botmux plugin: receive, filter, and reply to Feishu/Lark messages as your own user account, routing commands, mentions, or keywords to Botmux headless agent sessions with live chat context, Markdown RichText rendering, and emoji status lifecycle.",
   "type": "module",
   "keywords": [

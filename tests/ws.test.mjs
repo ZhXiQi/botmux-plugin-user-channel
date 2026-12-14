@@ -34,9 +34,12 @@ test("connectWebSocket refuses plain ws:// unless allowPlainLoopback is explicit
   );
 });
 
-test("connectWebSocket performs RFC6455 handshake, auto-pongs pings, and reassembles fragmented frames", async (t) => {
-  let receivedClientFrames = [];
+test("connectWebSocket performs RFC6455 handshake, auto-pongs pings, and reassembles coalesced fragmented frames", async (t) => {
+  const receivedClientFrames = [];
+  const sockets = new Set();
   const server = net.createServer((sock) => {
+    sockets.add(sock);
+    sock.on("close", () => sockets.delete(sock));
     let upgraded = false;
     let buf = Buffer.alloc(0);
     sock.on("data", (chunk) => {
@@ -50,14 +53,20 @@ test("connectWebSocket performs RFC6455 handshake, auto-pongs pings, and reassem
         const accept = createHash("sha1")
           .update(`${keyMatch[1].trim()}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
           .digest("base64");
-        sock.write(
-          `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`
-        );
         upgraded = true;
-        // Send a PING followed by a 2-fragment binary message
-        sock.write(buildFrame(OP_PING, Buffer.from("beat"), { mask: false }));
-        sock.write(buildFrame(OP_BINARY, Buffer.from("part1-"), { mask: false, fin: false }));
-        sock.write(buildFrame(OP_CONT, Buffer.from("part2"), { mask: false, fin: true }));
+        // Intentionally coalesce HTTP 101 + PING + 2 fragmented binary frames into ONE write
+        // to verify zero frame loss before callers attach ws.on("message").
+        sock.write(
+          Buffer.concat([
+            Buffer.from(
+              `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+              "latin1"
+            ),
+            buildFrame(OP_PING, Buffer.from("beat"), { mask: false }),
+            buildFrame(OP_BINARY, Buffer.from("part1-"), { mask: false, fin: false }),
+            buildFrame(OP_CONT, Buffer.from("part2"), { mask: false, fin: true }),
+          ])
+        );
       }
       while (true) {
         const frame = parseFrame(buf);
@@ -69,7 +78,10 @@ test("connectWebSocket performs RFC6455 handshake, auto-pongs pings, and reassem
   });
 
   await new Promise((res) => server.listen(0, "127.0.0.1", res));
-  t.after(() => new Promise((res) => server.close(res)));
+  t.after(() => {
+    for (const s of sockets) s.destroy();
+    return new Promise((res) => server.close(res));
+  });
   const { port } = server.address();
 
   const ws = await connectWebSocket(`ws://127.0.0.1:${port}/ws/v2`, {
