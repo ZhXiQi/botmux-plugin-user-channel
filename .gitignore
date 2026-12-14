@@ -1,0 +1,8 @@
+dist/
+node_modules/
+*.tgz
+*.tgz.sha512
+.DS_Store
+private/
+ledger.json
+user-channel.lock

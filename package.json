@@ -1,0 +1,44 @@
+{
+  "name": "@yeyitech/botmux-plugin-user-channel",
+  "version": "0.1.0",
+  "description": "Botmux plugin: receive, filter, and reply to Feishu/Lark messages as your own user account, routing commands, mentions, or keywords to Botmux headless agent sessions with live chat context, Markdown RichText rendering, and emoji status lifecycle.",
+  "type": "module",
+  "keywords": [
+    "botmux-plugin",
+    "botmux",
+    "feishu",
+    "lark",
+    "user-channel",
+    "automation"
+  ],
+  "homepage": "https://github.com/yeyitech/botmux-plugin-user-channel#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yeyitech/botmux-plugin-user-channel.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yeyitech/botmux-plugin-user-channel/issues"
+  },
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "node ./scripts/build.mjs",
+    "test": "npm run build && node --test tests/*.test.mjs"
+  },
+  "files": [
+    "dist/",
+    "README.md",
+    "LICENSE"
+  ],
+  "botmux": {
+    "schemaVersion": 1,
+    "id": "user-channel",
+    "displayName": "User Channel",
+    "description": "Receive, filter, and reply to Feishu/Lark messages as your own user account, waking Botmux headless agent sessions from any chat with live context, Markdown RichText rendering, and emoji status reactions.",
+    "service": {
+      "mode": "auto"
+    }
+  }
+}
