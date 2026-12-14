@@ -88,6 +88,40 @@ test("runHeadlessAgent invokes botmux headless run + result with argv safety and
   assert.equal(calls[1].argv[1], "result");
 });
 
+test("runHeadlessAgent exits immediately on terminal not_found state without polling until timeout", async () => {
+  let resultPolls = 0;
+  const output = await runHeadlessAgent(
+    { botId: "cli_a1b2c3d4e5f60001", timeoutSeconds: 60 },
+    "check",
+    {
+      pollIntervalMs: 10,
+      runner: async (_bin, argv) => {
+        if (argv[1] === "run") {
+          return {
+            status: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              created: { sessionId: "sess_x", headlessId: "hl_x" },
+              trigger: { triggerId: "trg_x" },
+            }),
+            stderr: "",
+            timedOut: false,
+          };
+        }
+        resultPolls += 1;
+        return {
+          status: 0,
+          stdout: JSON.stringify({ state: "not_found" }),
+          stderr: "",
+          timedOut: false,
+        };
+      },
+    }
+  );
+  assert.equal(output, "");
+  assert.equal(resultPolls, 1);
+});
+
 test("FeishuUserClient sendText falls back to inlineOnly when gateway rejects block RichText", async () => {
   const sentCmds = [];
   let attempt = 0;
@@ -194,4 +228,57 @@ test("UserChannelEngine observes context, deduplicates messages, runs emoji life
     events.map((e) => `${e.op}:${e.key || e.text}`),
     ["react:HAMMER", "react:OnIt", "edit:Working...", "edit:**Done**", "unreact:OnIt", "react:DONE"]
   );
+});
+
+test("UserChannelEngine serializes concurrent matching messages within the same chat", async (t) => {
+  const dir = makeTempDir(t);
+  const cfg = normalizeConfig({
+    enabled: true,
+    ownerId: "owner_1",
+    contextMessages: 0,
+    agents: { coder: { botId: "cli_a1b2c3d4e5f60001" } },
+    rules: [{ name: "r1", agent: "coder", on: { command: "/coder" }, scope: "self", reply: "send" }],
+  });
+
+  const timeline = [];
+  const noopClient = {
+    async react() {},
+    async unreact() {},
+    async sendText(_creds, _chat, text) {
+      timeline.push(`send:${text}`);
+      return "s";
+    },
+    async editText() {
+      return true;
+    },
+  };
+
+  const engine = new UserChannelEngine({
+    config: cfg,
+    credentialsPath: join(dir, "creds.json"),
+    ledger: new MessageLedger(join(dir, "ledger.json")),
+    client: noopClient,
+    executor: async (_spec, prompt) => {
+      timeline.push(`start:${prompt}`);
+      await new Promise((r) => setTimeout(r, prompt === "first" ? 30 : 5));
+      timeline.push(`end:${prompt}`);
+      return `reply-${prompt}`;
+    },
+  });
+  engine._credentials = { user_id: "owner_1", cookies: { s: "1" }, device_id: "d1" };
+
+  await engine.onMessages([
+    { id: "seq1", type: wire.MSG_TYPE_TEXT, sender: "owner_1", chat: "same-chat", text: "/coder first" },
+    { id: "seq2", type: wire.MSG_TYPE_TEXT, sender: "owner_1", chat: "same-chat", text: "/coder second" },
+  ]);
+  await engine.waitIdle();
+
+  assert.deepEqual(timeline, [
+    "start:first",
+    "end:first",
+    "send:reply-first",
+    "start:second",
+    "end:second",
+    "send:reply-second",
+  ]);
 });

@@ -18,7 +18,7 @@ async function dispatchHostCli(mod, homeDir, api, commandName, args = []) {
     pluginId: "user-channel",
     pluginDir: join(homeDir, "dist"),
     packageName: "@yeyitech/botmux-plugin-user-channel",
-    version: "0.1.1",
+    version: "0.1.2",
     manifest: { schemaVersion: 1, id: "user-channel" },
     args,
     api,

@@ -57,8 +57,7 @@ function defaultSpawnRunner(bin, argv, { env, timeoutMs }) {
 
 function sleep(ms) {
   return new Promise((resolve) => {
-    const t = setTimeout(resolve, ms);
-    t.unref?.();
+    setTimeout(resolve, ms);
   });
 }
 
@@ -130,7 +129,7 @@ export async function runHeadlessAgent(
       if (!pollRes.timedOut) {
         const payload = parseJsonTail(pollRes.stdout) || {};
         const state = payload.state;
-        if (state === "completed" || state === "failed" || state === "interrupted") {
+        if (state === "completed" || state === "failed" || state === "interrupted" || state === "not_found") {
           if (state !== "completed") {
             logFn("agent_turn_terminal", { botId, state });
             return "";

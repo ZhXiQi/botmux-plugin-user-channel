@@ -11,6 +11,8 @@ import {
   connectWebSocket,
   parseFrame,
 } from "../src/core/ws.js";
+import { FeishuUserListener } from "../src/core/client.js";
+import * as wire from "../src/core/wire.js";
 
 test("buildFrame and parseFrame round-trip small and 16-bit masked/unmasked payloads", () => {
   const small = Buffer.from("hello-ws");
@@ -103,4 +105,119 @@ test("connectWebSocket performs RFC6455 handshake, auto-pongs pings, and reassem
     receivedClientFrames.some((f) => f.opcode === OP_BINARY && f.payload.toString() === "client-echo"),
     true
   );
+});
+
+test("FeishuUserListener ACKs a sid frame coalesced into the HTTP 101 handshake packet", async (t) => {
+  const ackSids = [];
+  const sockets = new Set();
+
+  // Construct a protobuf Frame carrying sid="sid-probe" and CMD_PUSH_MESSAGES
+  const textElem = Buffer.concat([
+    wire.varintField(1, wire.TAG_TEXT),
+    wire.bytesField(3, wire.stringField(1, "/coder ping")),
+  ]);
+  const richText = Buffer.concat([
+    wire.stringField(1, "e1"),
+    wire.bytesField(3, wire.bytesField(1, Buffer.concat([wire.stringField(1, "e1"), wire.bytesField(2, textElem)]))),
+  ]);
+  const msgBuf = Buffer.concat([
+    wire.stringField(1, "m_first"),
+    wire.varintField(2, wire.MSG_TYPE_TEXT),
+    wire.stringField(3, "u_1"),
+    wire.bytesField(5, wire.bytesField(3, richText)),
+    wire.stringField(10, "c_1"),
+  ]);
+  const pushPayload = wire.bytesField(1, Buffer.concat([wire.stringField(1, "m_first"), wire.bytesField(2, msgBuf)]));
+  const pkt = Buffer.concat([
+    wire.stringField(1, "sid-probe"),
+    wire.varintField(2, 1),
+    wire.varintField(3, wire.CMD_PUSH_MESSAGES),
+    wire.bytesField(5, pushPayload),
+  ]);
+  const pbFrame = Buffer.concat([
+    wire.varintField(3, 1),
+    wire.varintField(4, 1),
+    wire.stringField(7, "pb"),
+    wire.bytesField(8, pkt),
+  ]);
+
+  let resolveAck;
+  const ackSeen = new Promise((r) => {
+    resolveAck = r;
+  });
+
+  const server = net.createServer((sock) => {
+    sockets.add(sock);
+    sock.on("close", () => sockets.delete(sock));
+    let upgraded = false;
+    let buf = Buffer.alloc(0);
+    sock.on("data", (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (!upgraded) {
+        const sep = buf.indexOf("\r\n\r\n");
+        if (sep < 0) return;
+        const head = buf.subarray(0, sep).toString("latin1");
+        buf = buf.subarray(sep + 4);
+        const keyMatch = /Sec-WebSocket-Key:\s*([^\r\n]+)/i.exec(head);
+        const accept = createHash("sha1")
+          .update(`${keyMatch[1].trim()}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+          .digest("base64");
+        upgraded = true;
+        sock.write(
+          Buffer.concat([
+            Buffer.from(
+              `HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n\r\n`,
+              "latin1"
+            ),
+            buildFrame(OP_BINARY, pbFrame, { mask: false }),
+          ])
+        );
+      }
+      while (true) {
+        const frame = parseFrame(buf);
+        if (!frame) break;
+        buf = frame.rest;
+        if (frame.opcode === OP_BINARY) {
+          const decoded = wire.decodeFrame(frame.payload);
+          if (decoded.cmd === wire.CMD_ACK && decoded.sid) {
+            ackSids.push(decoded.sid);
+            resolveAck(decoded.sid);
+          }
+        }
+      }
+    });
+  });
+
+  await new Promise((res) => server.listen(0, "127.0.0.1", res));
+  t.after(() => {
+    for (const s of sockets) s.destroy();
+    return new Promise((res) => server.close(res));
+  });
+  const { port } = server.address();
+
+  const receivedMsgs = [];
+  const linkStates = [];
+  const listener = new FeishuUserListener({
+    creds: { region: "feishu", cookies: { s: "1" }, device_id: "d1" },
+    onMessages: (msgs) => receivedMsgs.push(...msgs),
+    onLink: (st) => linkStates.push(st),
+    regionOverrides: {
+      ws: `ws://127.0.0.1:${port}/ws/v2`,
+      ticket: `http://127.0.0.1:${port}/ticket`,
+    },
+    fetchFn: async () => ({ ok: true, status: 200, json: async () => ({ ticket: "tk-1" }) }),
+    allowPlainLoopback: true,
+    heartbeatIntervalMs: 60_000,
+  });
+
+  const runPromise = listener.run();
+  const gotSid = await ackSeen;
+  listener.stop();
+  await runPromise;
+
+  assert.equal(gotSid, "sid-probe");
+  assert.deepEqual(ackSids, ["sid-probe"]);
+  assert.equal(receivedMsgs.length, 1);
+  assert.equal(receivedMsgs[0].text, "/coder ping");
+  assert.deepEqual(linkStates, ["up", "down"]);
 });

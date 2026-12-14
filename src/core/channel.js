@@ -64,6 +64,7 @@ export class UserChannelEngine {
     this._stopped = false;
     this._activeListener = null;
     this._inFlight = new Set();
+    this._chatQueues = new Map();
     this._reconnectTimer = null;
   }
 
@@ -156,9 +157,18 @@ export class UserChannelEngine {
 
       this.stats.matched += 1;
       this.log("rule_matched", { rule: plan.rule, agent: plan.agent, chat: msg.chat, mode: plan.reply });
-      const task = this._respond(msg, plan).finally(() => {
-        this._inFlight.delete(task);
-      });
+      const chatKey = String(msg.chat || "__global__");
+      const prev = this._chatQueues.get(chatKey) || Promise.resolve();
+      const task = prev
+        .catch(() => {})
+        .then(() => this._respond(msg, plan))
+        .finally(() => {
+          this._inFlight.delete(task);
+          if (this._chatQueues.get(chatKey) === task) {
+            this._chatQueues.delete(chatKey);
+          }
+        });
+      this._chatQueues.set(chatKey, task);
       this._inFlight.add(task);
     }
   }
