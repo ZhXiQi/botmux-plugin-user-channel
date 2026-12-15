@@ -2,10 +2,15 @@
  * Host service for Botmux User Channel plugin.
  *
  * Exposes loopback-only HTTP endpoints on `127.0.0.1:9364` (overridable via `PORT`):
- *   GET  /health      -> minimal liveness & state (no secrets)
- *   GET  /status      -> redacted config summary, link state, and counters (fail-closed Bearer auth)
- *   POST /reload      -> hot-reload `config.json` and reconcile listener (fail-closed Bearer auth)
- *   POST /test-match  -> dry-run trigger rule matcher without hitting network (fail-closed Bearer auth)
+ *   GET  /health               -> minimal liveness & state (no secrets)
+ *   GET  /status               -> redacted config, credentials, QR login, link state, observed chats (Bearer auth)
+ *   GET  /chats                -> recently observed numeric chat IDs for allowlist setup (Bearer auth)
+ *   POST /reload               -> hot-reload `config.json` and reconcile listener (Bearer auth)
+ *   POST /test-match           -> dry-run trigger rule matcher without hitting network (Bearer auth)
+ *   POST /login/start          -> start Feishu / Lark QR login session (Bearer auth)
+ *   POST /login/select-tenant  -> choose organization on multi-tenant QR login (Bearer auth)
+ *   POST /login/cancel         -> cancel active QR login session (Bearer auth)
+ *   POST /logout               -> remove stored private credentials and stop listener (Bearer auth)
  *
  * Security invariants:
  * - Binds strictly to `127.0.0.1`.
@@ -16,16 +21,22 @@
  */
 import { timingSafeEqual } from "node:crypto";
 import { watch } from "node:fs";
+import { unlink } from "node:fs/promises";
 import { createServer } from "node:http";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  defaultCredentialsPath,
   inspectCredentialsFile,
   readConfigFile,
+  removeCredentialsFile,
   resolveCredentialsPath,
   validateConfig,
+  writeConfigFile,
 } from "../core/config.js";
 import { acquireInstanceLock, MessageLedger } from "../core/ledger.js";
+import { ObservedChatsStore } from "../core/observed-chats.js";
+import { normalizeLoginRegion, QrLoginError, QrLoginManager } from "../core/qr-login.js";
 import { compileRules, DEFAULT_SUFFIX, matchMessage } from "../core/rules.js";
 import { UserChannelEngine } from "../core/channel.js";
 
@@ -35,6 +46,7 @@ const HOME = process.env.BOTMUX_PLUGIN_HOME || ".";
 const CONFIG_PATH = join(HOME, "config.json");
 const LEDGER_PATH = join(HOME, "ledger.json");
 const LOCK_PATH = join(HOME, "user-channel.lock");
+const OBSERVED_CHATS_PATH = join(HOME, "observed-chats.json");
 
 const LOOPBACK_HOST_RE = /^(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$/i;
 const MAX_BODY_BYTES = 32 * 1024;
@@ -92,12 +104,16 @@ export function createUserChannelServer({
   configPath = CONFIG_PATH,
   ledgerPath = LEDGER_PATH,
   lockPath = LOCK_PATH,
+  observedChatsPath = null,
   token = TOKEN,
   engineFactory = null,
+  loginManagerFactory = null,
   autoStart = true,
 } = {}) {
   const expectedToken = String(token || "").trim();
   const ledger = new MessageLedger(ledgerPath);
+  const chatsPath = observedChatsPath || join(pluginHome, basename(OBSERVED_CHATS_PATH));
+  const observedChats = new ObservedChatsStore(chatsPath);
   const runtime = {
     state: "idle",
     linkState: "down",
@@ -112,6 +128,32 @@ export function createUserChannelServer({
   let stopped = false;
   let reconcileInFlight = Promise.resolve();
 
+  const onLoginConfirmed = async (account) => {
+    try {
+      const cfg = await readConfigFile(configPath, { createIfMissing: true });
+      let changed = false;
+      if (account?.region && cfg.region !== account.region) {
+        cfg.region = account.region;
+        changed = true;
+      }
+      if (cfg.credentialsPath) {
+        // Point back to newly generated default private creds.json
+        cfg.credentialsPath = "";
+        changed = true;
+      }
+      if (changed) {
+        await writeConfigFile(configPath, cfg);
+      }
+    } catch {
+      // Non-fatal: reconcile will still inspect default private credentials.
+    }
+    await reconcile();
+  };
+
+  const loginManager = loginManagerFactory
+    ? loginManagerFactory({ pluginHome, onConfirmed: onLoginConfirmed, logFn: log })
+    : new QrLoginManager({ pluginHome, onConfirmed: onLoginConfirmed, logFn: log });
+
   async function stopEngine() {
     if (engine) {
       engine.stop();
@@ -125,6 +167,7 @@ export function createUserChannelServer({
   }
 
   async function _reconcileNow() {
+    await observedChats.load();
     const cfg = await readConfigFile(configPath, { createIfMissing: true });
     const credsPath = resolveCredentialsPath(cfg, pluginHome);
     const credsInfo = await inspectCredentialsFile(credsPath);
@@ -162,8 +205,8 @@ export function createUserChannelServer({
     }
 
     const nextEngine = engineFactory
-      ? engineFactory({ config: cfg, credentialsPath: credsPath, ledger, logFn: log })
-      : new UserChannelEngine({ config: cfg, credentialsPath: credsPath, ledger, logFn: log });
+      ? engineFactory({ config: cfg, credentialsPath: credsPath, ledger, observedChats, logFn: log })
+      : new UserChannelEngine({ config: cfg, credentialsPath: credsPath, ledger, observedChats, logFn: log });
     engine = nextEngine;
     runtime.state = "running";
     runtime.lastError = "";
@@ -243,6 +286,7 @@ export function createUserChannelServer({
     }
 
     if (req.method === "GET" && url.pathname === "/status") {
+      await observedChats.load();
       const cfg = await readConfigFile(configPath, { createIfMissing: true });
       const credsPath = resolveCredentialsPath(cfg, pluginHome);
       const credsInfo = await inspectCredentialsFile(credsPath);
@@ -259,8 +303,14 @@ export function createUserChannelServer({
           configured: credsInfo.exists,
           valid: credsInfo.valid,
           region: credsInfo.region || cfg.region,
+          userId: credsInfo.userId || "",
+          userName: credsInfo.userName || "",
+          tenantName: credsInfo.tenantName || "",
+          loggedInAt: credsInfo.loggedInAt || "",
           reason: credsInfo.valid ? null : credsInfo.reason,
         },
+        login: loginManager.getState(),
+        observedChats: observedChats.list(30),
         config: {
           enabled: cfg.enabled,
           region: cfg.region,
@@ -279,6 +329,78 @@ export function createUserChannelServer({
         },
         ledgerSize: await ledger.size(),
       });
+    }
+
+    if (req.method === "GET" && url.pathname === "/chats") {
+      await observedChats.load();
+      const limit = Math.max(1, Math.min(100, Number(url.searchParams.get("limit") || 50) || 50));
+      return sendJson(res, 200, { ok: true, chats: observedChats.list(limit) });
+    }
+
+    if (req.method === "POST" && url.pathname === "/login/start") {
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+      }
+      const cfg = await readConfigFile(configPath, { createIfMissing: true });
+      const region = normalizeLoginRegion(body.region || cfg.region || "feishu");
+      try {
+        const login = await loginManager.start({ region });
+        return sendJson(res, 200, { ok: true, login });
+      } catch (err) {
+        const code = err instanceof QrLoginError ? err.message : "qr_login_start_failed";
+        return sendJson(res, 502, { ok: false, error: code });
+      }
+    }
+
+    if (req.method === "POST" && url.pathname === "/login/select-tenant") {
+      let body;
+      try {
+        body = await readJsonBody(req);
+      } catch (err) {
+        return sendJson(res, err.statusCode || 400, { ok: false, error: err.message });
+      }
+      const userId = String(body.userId || "").trim();
+      if (!userId) {
+        return sendJson(res, 400, { ok: false, error: "user_id_required" });
+      }
+      try {
+        const result = loginManager.selectTenant(userId);
+        return sendJson(res, 200, { ok: true, ...result, login: loginManager.getState() });
+      } catch (err) {
+        const code = err instanceof QrLoginError ? err.message : "tenant_select_failed";
+        return sendJson(res, 400, { ok: false, error: code });
+      }
+    }
+
+    if (req.method === "POST" && url.pathname === "/login/cancel") {
+      const login = loginManager.cancel();
+      return sendJson(res, 200, { ok: true, login });
+    }
+
+    if (req.method === "POST" && url.pathname === "/logout") {
+      loginManager.stop();
+      await stopEngine();
+      const defaultPath = defaultCredentialsPath(pluginHome);
+      let removed = false;
+      try {
+        removed = await removeCredentialsFile(defaultPath);
+      } catch (err) {
+        return sendJson(res, 500, { ok: false, error: err?.message || "logout_failed" });
+      }
+      // Best-effort cleanup of any CLI QR preview
+      await unlink(join(pluginHome, "private", "login-qr.svg")).catch(() => {});
+      // If config referenced an external credentialsPath, clear the pointer without deleting external files
+      const cfg = await readConfigFile(configPath, { createIfMissing: true });
+      if (cfg.credentialsPath) {
+        cfg.credentialsPath = "";
+        await writeConfigFile(configPath, cfg);
+      }
+      await reconcile();
+      log("logout", { removed });
+      return sendJson(res, 200, { ok: true, removed, state: runtime.state });
     }
 
     if (req.method === "POST" && url.pathname === "/reload") {
@@ -320,12 +442,14 @@ export function createUserChannelServer({
 
   async function startService() {
     if (!autoStart || stopped) return;
+    await observedChats.load();
     await reconcile();
     startConfigWatcher();
   }
 
   async function stopService() {
     stopped = true;
+    loginManager.stop();
     if (watchDebounce) {
       clearTimeout(watchDebounce);
       watchDebounce = null;
@@ -339,9 +463,10 @@ export function createUserChannelServer({
       configWatcher = null;
     }
     await stopEngine();
+    await observedChats.close();
   }
 
-  return { server, ledger, reconcile, startService, stopService };
+  return { server, ledger, observedChats, loginManager, reconcile, startService, stopService };
 }
 
 const isMain = Boolean(process.argv[1]) && resolve(process.argv[1]) === fileURLToPath(import.meta.url);

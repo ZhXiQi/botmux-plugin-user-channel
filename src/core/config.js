@@ -5,7 +5,7 @@
  * strictly in a private `0600` file (never embedded in `config.json` or echoed).
  */
 import { randomUUID } from "node:crypto";
-import { lstat, mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { lstat, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { DEFAULT_SUFFIX, compileRules, RuleError } from "./rules.js";
 import { validateCredentialsObject } from "./client.js";
@@ -172,9 +172,28 @@ export async function inspectCredentialsFile(filePath) {
       valid: true,
       region: String(parsed.region || "feishu"),
       hasUserId: Boolean(parsed.user_id),
+      userId: String(parsed.user_id || ""),
+      userName: String(parsed.user_name || ""),
+      tenantName: String(parsed.tenant_name || ""),
+      loggedInAt: String(parsed.logged_in_at || ""),
     };
   } catch {
     return { exists: true, valid: false, reason: "invalid_json" };
+  }
+}
+
+export async function removeCredentialsFile(filePath) {
+  if (!filePath) return false;
+  try {
+    const st = await lstat(filePath);
+    if (st.isSymbolicLink()) {
+      throw new Error("refusing_to_remove_symlink_credentials");
+    }
+    await unlink(filePath);
+    return true;
+  } catch (err) {
+    if (err?.code === "ENOENT") return false;
+    throw err;
   }
 }
 

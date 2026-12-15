@@ -6,11 +6,14 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 import cliCommands from "../src/cli/index.js";
+import { installCredentialsFile } from "../src/core/config.js";
+import { ObservedChatsStore } from "../src/core/observed-chats.js";
+import { renderQrSvgDataUrl } from "../src/core/qr.js";
 
 const PLUGIN_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const DIST_RUNTIME = join(PLUGIN_ROOT, "dist", "user-channel", "dist");
 
-async function dispatchHostCli(mod, homeDir, api, commandName, args = []) {
+async function dispatchHostCli(mod, homeDir, api, commandName, args = [], extraCtx = {}) {
   const exported = mod.default ?? mod;
   const handler = exported?.[commandName];
   const handlerCtx = {
@@ -18,10 +21,11 @@ async function dispatchHostCli(mod, homeDir, api, commandName, args = []) {
     pluginId: "user-channel",
     pluginDir: join(homeDir, "dist"),
     packageName: "@yeyitech/botmux-plugin-user-channel",
-    version: "0.1.2",
+    version: "0.2.0",
     manifest: { schemaVersion: 1, id: "user-channel" },
     args,
     api,
+    ...extraCtx,
   };
   if (typeof handler === "function") return handler(handlerCtx, api);
   if (handler && typeof handler.run === "function") return handler.run(handlerCtx, api);
@@ -48,7 +52,7 @@ test("built CLI manifest and exports satisfy Botmux host run(ctx, api) contract"
   const exported = builtMod.default ?? builtMod;
 
   assert.equal(manifest.schemaVersion, 1);
-  assert.equal(manifest.commands.length, 9);
+  assert.equal(manifest.commands.length, 12);
   for (const entry of manifest.commands) {
     const handler = exported[entry.name];
     const valid = typeof handler === "function" || (handler && typeof handler.run === "function");
@@ -56,7 +60,7 @@ test("built CLI manifest and exports satisfy Botmux host run(ctx, api) contract"
   }
 });
 
-test("all 9 CLI commands run via host contract, resolve pluginHome from pluginDir/settingsPath, and install 0600 creds", async (t) => {
+test("all 12 CLI commands run via host contract, including login, logout, chats, and 0600 creds", async (t) => {
   const sandbox = mkdtempSync(join(tmpdir(), "user-channel-cli-"));
   const pluginHome = join(sandbox, "plugins", "user-channel");
   mkdirSync(join(pluginHome, "dist"), { recursive: true });
@@ -70,9 +74,70 @@ test("all 9 CLI commands run via host contract, resolve pluginHome from pluginDi
   });
 
   const api = makeHostApi(pluginHome);
-  const run = (cmd, args = []) => dispatchHostCli({ default: cliCommands }, pluginHome, api, cmd, args);
+  const run = (cmd, args = [], extraCtx = {}) =>
+    dispatchHostCli({ default: cliCommands }, pluginHome, api, cmd, args, extraCtx);
 
-  // Import credentials securely into pluginHome/private/creds.json
+  // 1. Built-in QR login with mocked session (multi-tenant selected via --tenant)
+  let printed = "";
+  let selectedTenantId = "";
+  const loginOut = await run("user-channel:login", ["--region", "lark", "--tenant", "2"], {
+    _write: (s) => {
+      printed += s;
+    },
+    _loginSessionFactory: ({ pluginHome: h, region, onStateChange }) => ({
+      async init() {
+        return {
+          status: "waiting",
+          region,
+          qrDataUrl: renderQrSvgDataUrl('{"qrlogin":{"token":"mock_tok"}}'),
+        };
+      },
+      renderTerminalQr() {
+        return "██ MOCK QR ██";
+      },
+      selectTenant(uid) {
+        selectedTenantId = uid;
+      },
+      async pollUntilDone() {
+        onStateChange({ status: "scanned", scannedUser: { name: "Bob" } });
+        onStateChange({
+          status: "choose_tenant",
+          tenants: [
+            { userId: "u_1", tenantName: "Alpha" },
+            { userId: "u_2", tenantName: "Beta" },
+          ],
+        });
+        await installCredentialsFile(h, {
+          region,
+          cookies: { session: "cli_secret_cookie" },
+          device_id: "dev_cli",
+          user_id: selectedTenantId || "u_2",
+          user_name: "Bob",
+          tenant_name: "Beta",
+        });
+        return {
+          status: "confirmed",
+          account: { region, userId: selectedTenantId || "u_2", userName: "Bob", tenantName: "Beta" },
+        };
+      },
+      cancel() {},
+    }),
+  });
+  assert.match(printed, /MOCK QR/);
+  assert.match(printed, /已扫码（Bob）/);
+  assert.equal(selectedTenantId, "u_2");
+  assert.match(loginOut, /登录成功：Bob @Beta \(u_2\)/);
+  assert.equal(loginOut.includes("cli_secret_cookie"), false);
+  // Temp login-qr.svg must be cleaned up after completion
+  assert.equal(existsSync(join(pluginHome, "private", "login-qr.svg")), false);
+  assert.equal(api.config.get().region, "lark");
+
+  // 2. Logout clears private credentials
+  const logoutOut = await run("user-channel:logout");
+  assert.match(logoutOut, /已清除私有会话凭据/);
+  assert.equal(existsSync(join(pluginHome, "private", "creds.json")), false);
+
+  // 3. Import credentials securely into pluginHome/private/creds.json
   const srcCreds = join(sandbox, "import-creds.json");
   writeFileSync(
     srcCreds,
@@ -86,7 +151,7 @@ test("all 9 CLI commands run via host contract, resolve pluginHome from pluginDi
   assert.equal(existsSync(privateCreds), true);
   assert.equal(statSync(privateCreds).mode & 0o777, 0o600);
 
-  // Add agent & rules
+  // 4. Add agent & rules
   assert.match(
     await run("user-channel:agent-add", ["--name", "coder", "--bot", "cli_a1b2c3d4e5f60001", "--timeout", "300"]),
     /已新增 Agent coder/
@@ -100,23 +165,32 @@ test("all 9 CLI commands run via host contract, resolve pluginHome from pluginDi
     /enabled=true/
   );
 
-  // Dry-run test-match
+  // 5. Observed chats discovery
+  const chatStore = new ObservedChatsStore(join(pluginHome, "observed-chats.json"));
+  chatStore.record("7000000000000000099", { isOwner: true, ts: 1700000000000 });
+  await chatStore.flush();
+  const chatsRes = JSON.parse(await run("user-channel:chats", ["--limit", "5"]));
+  assert.equal(chatsRes.count, 1);
+  assert.equal(chatsRes.chats[0].chatId, "7000000000000000099");
+
+  // 6. Dry-run test-match
   const matchRes = JSON.parse(await run("user-channel:test-match", ["--text", "/coder fix bug"]));
   assert.equal(matchRes.matched, true);
   assert.equal(matchRes.plan.agent, "coder");
   assert.equal(matchRes.plan.prompt, "fix bug");
 
-  // Status & rules never echo secrets
+  // 7. Status & rules never echo secrets
   const statusStr = await run("user-channel:status");
   assert.equal(statusStr.includes("opaque_secret"), false);
   const status = JSON.parse(statusStr);
   assert.equal(status.config.enabled, true);
   assert.equal(status.credentials.valid, true);
+  assert.equal(status.observedChatsCount, 1);
 
   const rulesOut = JSON.parse(await run("user-channel:rules"));
   assert.equal(rulesOut.rules.length, 1);
 
-  // Remove rule & agent
+  // 8. Remove rule & agent
   assert.match(await run("user-channel:rule-remove", ["r1"]), /已删除规则 r1/);
   assert.match(await run("user-channel:agent-remove", ["coder"]), /已移除 Agent coder/);
 });

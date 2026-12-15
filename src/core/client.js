@@ -33,6 +33,7 @@ export const USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36";
 
 const ACCESS_SALT = "f8a69f1719916z";
+export const DEFAULT_FRONTIER_APP_KEY = "5f45da0e6c7a17dcba80494ef0ab9b21";
 
 export class FeishuUserError extends Error {
   constructor(message) {
@@ -90,7 +91,8 @@ function newCid() {
 }
 
 export function computeAccessKey(creds) {
-  const raw = `2${String(creds?.app_key || "")}${String(creds?.device_id || "")}${ACCESS_SALT}`;
+  const appKey = String(creds?.app_key || DEFAULT_FRONTIER_APP_KEY);
+  const raw = `2${appKey}${String(creds?.device_id || "")}${ACCESS_SALT}`;
   return createHash("md5").update(raw, "utf8").digest("hex");
 }
 

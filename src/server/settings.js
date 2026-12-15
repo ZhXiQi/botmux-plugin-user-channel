@@ -3,7 +3,10 @@
  *
  * Security invariant: never reads or echoes credential cookies/tokens back to the UI.
  */
-import { dirname } from "node:path";
+import { readFileSync, statSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+import { validateCredentialsObject } from "../core/client.js";
 import {
   AGENT_NAME_RE,
   ALLOWED_EFFORTS,
@@ -14,12 +17,46 @@ import {
   normalizeAgentSpec,
   normalizeConfig,
   normalizeRuleEntry,
+  resolveCredentialsPath,
   validateConfig,
 } from "../core/config.js";
 import { COMMAND_RE, SCOPES, REPLY_MODES } from "../core/rules.js";
 
 function readRaw(api) {
   return normalizeConfig(api.config.get() || {});
+}
+
+function resolvePluginHome(api) {
+  if (api?.settingsPath) return dirname(String(api.settingsPath));
+  if (process.env.BOTMUX_PLUGIN_HOME) return String(process.env.BOTMUX_PLUGIN_HOME);
+  return join(homedir(), ".botmux", "plugins", "user-channel");
+}
+
+function inspectCredentialsSync(filePath) {
+  if (!filePath) return { configured: false, valid: false, reason: "path_empty" };
+  try {
+    const st = statSync(filePath);
+    if (!st.isFile()) return { configured: false, valid: false, reason: "not_a_file" };
+  } catch {
+    return { configured: false, valid: false, reason: "missing" };
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(filePath, "utf8"));
+    const err = validateCredentialsObject(parsed);
+    if (err) return { configured: true, valid: false, reason: err };
+    return {
+      configured: true,
+      valid: true,
+      region: String(parsed.region || "feishu"),
+      user_id: String(parsed.user_id || ""),
+      user_name: String(parsed.user_name || ""),
+      tenant_name: String(parsed.tenant_name || ""),
+      logged_in_at: String(parsed.logged_in_at || ""),
+      reason: null,
+    };
+  } catch {
+    return { configured: true, valid: false, reason: "invalid_json" };
+  }
 }
 
 function parseLines(raw) {
@@ -64,13 +101,15 @@ function serializeRules(rules) {
 
 export function getSettings(api) {
   const cfg = readRaw(api);
-  const pluginHome = api?.settingsPath ? dirname(String(api.settingsPath)) : "";
+  const pluginHome = resolvePluginHome(api);
+  const credsPath = resolveCredentialsPath(cfg, pluginHome);
   return {
     enabled: cfg.enabled,
     region: cfg.region,
     owner_id: cfg.ownerId,
     credentials_path: cfg.credentialsPath,
     default_credentials_path: pluginHome ? defaultCredentialsPath(pluginHome) : "",
+    credentials_status: inspectCredentialsSync(credsPath),
     context_messages: cfg.contextMessages,
     quote_footer: cfg.quoteFooter,
     suffix: cfg.suffix,

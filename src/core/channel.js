@@ -34,6 +34,7 @@ export class UserChannelEngine {
     config,
     credentialsPath,
     ledger,
+    observedChats = null,
     client = new FeishuUserClient(),
     executor = null,
     listenerFactory = null,
@@ -42,6 +43,7 @@ export class UserChannelEngine {
     this.config = config;
     this.credentialsPath = credentialsPath;
     this.ledger = ledger || new MessageLedger("./ledger.json");
+    this.observedChats = observedChats;
     this.client = client;
     this.executor = executor || ((spec, prompt) => runHeadlessAgent(spec, prompt, { logFn }));
     this.listenerFactory =
@@ -83,12 +85,16 @@ export class UserChannelEngine {
   }
 
   _observe(messages) {
+    const owners = this._owners();
     for (const msg of messages) {
       if (msg.type !== "TEXT" && msg.type !== "POST") continue;
       const text = String(msg.text || "").trim();
       if (!text) continue;
       this.stats.messagesObserved += 1;
       const chat = String(msg.chat || "");
+      if (chat && this.observedChats) {
+        this.observedChats.record(chat, { isOwner: owners.has(String(msg.sender || "")) });
+      }
       let bucket = this.recentByChat.get(chat);
       if (!bucket) {
         bucket = [];

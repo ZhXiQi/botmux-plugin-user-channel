@@ -1,6 +1,8 @@
-# User Channel — Botmux 社区插件（v0.1.2）
+# User Channel — Botmux 社区插件（v0.2.0）
 
 以**你本人的飞书 / Lark 身份**实时读取消息流、按有序规则唤醒对应的 Botmux Headless Agent，并以**本人身份**回复或原地改写原生 Markdown 富文本结果（附带 `OnIt` / Agent 徽章 / `DONE` 表情生命周期）。
+
+内置**零依赖飞书 / Lark 网页扫码登录**（支持 Botmux Dashboard 页面扫码与 CLI 终端扫码，兼容多组织选租户）、**Botmux 已有 Bot 下拉选择**、**最近活跃群 ID 自动发现**与**规则离线试跑**，开箱即用，无需借助外部第三方登录脚本。
 
 ---
 
@@ -14,9 +16,9 @@ Botmux 原生基于官方 Bot API，适合「一个 Agent 一个机器人、显�
 
 > **重要说明与边界**
 >
-> - 本插件通过用户自行提供的飞书 / Lark 网页会话凭据（`creds.json`）直连网页版 WebSocket 与 `/im/gateway/` 协议；**不附带任何第三方非开源代码**，完全基于 Node.js `>= 22` 标准库实现。
+> - 本插件内置纯标准库实现的飞书 / Lark 网页扫码登录、纯 JS 二维码编码、WebSocket 推送客户端与 `/im/gateway/` 协议；**零 npm 运行时依赖**，**不附带任何第三方非开源代码**，完全基于 Node.js `>= 22` 标准库实现。
 > - **默认关闭（`enabled: false`）**、**默认仅响应本人消息（`scope: "self"`）**、内置防自触发循环尾注检查、消息级持久去重账本与单实例互斥锁。
-> - 仅适用于已获得授权的自托管个人或内部环境；凭据文件以 `0600` 权限存放在插件私有目录，**绝不写入 `config.json`、日志或 Dashboard 响应**。
+> - 仅适用于已获得授权的自托管个人或内部环境；扫码或导入的凭据文件以 `0600` 权限存放在插件私有目录，**绝不写入 `config.json`、日志或 Dashboard 响应**。
 
 ---
 
@@ -24,22 +26,24 @@ Botmux 原生基于官方 Bot API，适合「一个 Agent 一个机器人、显�
 
 | 护栏 | 默认值 | 说明 |
 | --- | --- | --- |
-| 默认关闭 | `enabled: false` | 安装后不会建立任何连接，直到显式配置 Agent、规则、凭据并启用。 |
+| 默认关闭 | `enabled: false` | 安装后不会建立任何连接，直到显式完成登录、配置 Agent 与规则并启用。 |
 | 仅响应本人 | `scope: "self"` | 默认只匹配自己发出的指令；响应他人（如「有人 @ 我」）必须显式设为 `scope: "any"`，并建议配合 `chats` / `senders` 白名单。**安全提示**：在 `scope: "any"` 下，他人消息会直接进入 Agent 提示词（存在提示词注入面），切勿在不可信群聊中对高权限 Agent 开启 `scope: "any"`。 |
+| 扫码重定向域名白名单 | 仅 `*.feishu.cn` / `*.larksuite.com` | 扫码登录手动处理跳转（`redirect: "manual"`），仅允许 HTTPS 且同区域官方域名，绝不向第三方主机泄露登录 Cookie。 |
 | 同群串行队列 | 按 `chatId` 串行 | 同一会话内连续命中的多条指令严格按顺序逐条执行与回写，避免并发交错或乱序；不同会话之间仍可并发处理。 |
 | 防循环保护 | `quoteFooter` / `suffix` | 任何以配置 AI 尾注或后缀结尾的消息都不会再次命中规则。 |
 | 持久去重账本 | `ledger.json` (`0600`) | 原子落盘记录已处理消息 ID（保留 30 天 / 最多 10,000 条），重启或重连不会重复执行。 |
+| 隐私友好会话发现 | `observed-chats.json` (`0600`) | 仅记录最近活跃会话的数字 ID 与计数，**不落盘任何聊天正文**，方便配置规则白名单。 |
 | 单实例互斥锁 | `user-channel.lock` | 同一插件目录仅允许一个进程持有账号长连接，自动清理失效 PID 锁。 |
-| 私有凭据隔离 | `private/creds.json` (`0600`) | 目录 `0700`、文件 `0600`、拒绝符号链接；每次重连自动热重读，轮换凭据无需重启。 |
-| 回环 HTTP fail-closed | 强制 Bearer 校验 | `/status`、`/reload`、`/test-match` 强制要求 `BOTMUX_PLUGIN_CARD_ACTION_TOKEN`（常量时间比较）；缺 token 时返回 `503`，同时拒绝非回环 `Host` 与任何 `Origin` 跨站请求。 |
+| 私有凭据隔离 | `private/creds.json` (`0600`) | 目录 `0700`、文件 `0600`、拒绝符号链接；每次重连自动热重读，重新扫码或退出登录即时生效。 |
+| 回环 HTTP fail-closed | 强制 Bearer 校验 | `/status`、`/chats`、`/login/*`、`/logout`、`/reload`、`/test-match` 强制要求 `BOTMUX_PLUGIN_CARD_ACTION_TOKEN`（常量时间比较）；缺 token 时返回 `503`，同时拒绝非回环 `Host` 与任何 `Origin` 跨站请求。 |
 
 ---
 
 ## 前置条件
 
-1. Botmux `>= 3.59.38`（支持 GitHub Release 分发安装与固定端口服务回环令牌注入），Node.js `>= 22`。
+1. Botmux `>= 3.59.38`（支持 GitHub Release 分发安装、固定端口服务回环令牌注入与 Dashboard 插件服务代理），Node.js `>= 22`。
 2. 至少一个已在线并可执行 `botmux headless run` 的目标 Botmux Bot。
-3. 一份你本人的飞书 / Lark 网页会话凭据 JSON（包含 `cookies` 对象与 `device_id`，可选 `region`、`user_id`、`app_key`、`web_app_id`）。
+3. 手机端飞书或 Lark App（用于直接扫码登录；也继续兼容手动导入已有 `creds.json`）。
 
 ---
 
@@ -64,15 +68,23 @@ botmux plugin enable user-channel
 
 ---
 
-## 配置方式
+## 快速上手（3 分钟开箱即用）
 
-配置保存在 `${BOTMUX_PLUGIN_HOME}/config.json`（权限 `0600`），后台服务监听配置变动并自动热重载。
+### 方式一：Botmux Dashboard 可视化操作（最推荐）
 
-### 方式一：CLI 子命令（推荐首次初始化）
+打开 **Botmux Dashboard → 插件 → User Channel**：
+
+1. **启动与扫码登录**：在「飞书 / Lark 账号登录」卡片选择区域（`飞书` 或 `Lark`），点击 **「扫码登录」**（若后台服务未运行会自动启动），用手机 App 扫一扫并确认；若账号归属多个企业/组织，直接在页面点选目标组织即可完成登录。
+2. **添加目标 Agent**：点击 **「+ 新增 Agent」**，从下拉菜单直接选择你已接入 Botmux 的机器人（无需手敲 `cli_...`）。
+3. **添加触发规则**：点击 **「+ 新增规则」**，设置指令（如 `/coder`）、选择对应 Agent、范围（建议先用 `self`）与回写模式（`send` / `edit`）。
+4. **启用并保存**：勾选 **「启用 User Channel 实时监听与唤醒」** → 点击 **「保存配置」**。
+5. **试跑与白名单**：可在页面底部直接输入消息点击 **「测试匹配」** 验证规则；监听收到消息后，「最近活跃会话」面板会列出数字群 ID，支持一键加入群白名单。
+
+### 方式二：CLI 子命令（12 个命令全覆盖）
 
 ```bash
-# 1. 安全导入本人网页态凭据（自动校验并以 0600 落盘到 private/creds.json）
-botmux user-channel:creds-set --file /path/to/creds.json
+# 1. 终端直接扫码登录飞书（国际版加 --region lark；多组织可附带 --tenant <序号|组织名>）
+botmux user-channel:login
 
 # 2. 注册目标 Botmux Agent
 botmux user-channel:agent-add --name coder --bot cli_a1b2c3d4e5f60001 --timeout 600 --badge StatusFlashOfInspiration
@@ -86,25 +98,32 @@ botmux user-channel:rule-add --name at-me --agent coder --mention --scope any --
 # 4. 离线验证规则命中（不联网、不触发 Agent）
 botmux user-channel:test-match --text "/coder 总结一下刚才的讨论"
 
-# 5. 开启通道并查看状态
+# 5. 开启通道、查看状态或查看最近活跃群 ID
 botmux user-channel:configure --enable --context 8 --footer "🤖 AI Reply"
 botmux user-channel:status
+botmux user-channel:chats
+
+# 其他运维命令：退出登录 / 手动导入已有 creds.json / 列表与删除
+botmux user-channel:logout
+botmux user-channel:creds-set --file /path/to/creds.json
+botmux user-channel:rules
 ```
-
-### 方式二：Botmux Dashboard
-
-打开 **Botmux Dashboard → 插件 → User Channel**，可视化维护区域、上下文条数、尾注、目标 Agents 与触发规则。Dashboard 不读取也不回显凭据文件内容。
 
 ---
 
-## 本地 HTTP 观测端点
+## 本地 HTTP 观测与控制端点
 
-Host Service 仅监听 `127.0.0.1:9364`（可通过环境变量 `PORT` 覆盖）：
+Host Service 仅监听 `127.0.0.1:9364`（可通过环境变量 `PORT` 覆盖）；除 `/health` 外均强制 Bearer 令牌校验（未注入 token 返回 `503`）：
 
-- `GET /health`：返回最小存活信息（`enabled`、`state`、`linkState`、`credentialsReady`、`authConfigured`、`lastError`，不含任何凭据或聊天正文）。
-- `GET /status`：返回脱敏配置摘要、连接状态、处理计数与最近事件摘要（强制 Bearer 校验，未注入 token 返回 `503`）。
-- `POST /reload`：触发配置与凭据热重载（强制 Bearer 校验）。
-- `POST /test-match`：离线测试一条消息是否命中当前规则（强制 Bearer 校验）。
+- `GET /health`：最小存活信息（`enabled`、`state`、`linkState`、`credentialsReady`、`authConfigured`、`lastError`，不含任何凭据或正文）。
+- `GET /status`：脱敏配置摘要、登录态与当前账号信息、活跃扫码登录状态、连接状态、计数、最近事件与最近活跃会话列表。
+- `GET /chats`：返回最近活跃会话数字 ID 列表。
+- `POST /login/start`：启动飞书 / Lark 扫码登录，返回内联 SVG 二维码 `qrDataUrl`。
+- `POST /login/select-tenant`：多组织账号选择目标组织。
+- `POST /login/cancel`：取消进行中的扫码登录。
+- `POST /logout`：断开监听并安全清除插件私有 `0600` 凭据。
+- `POST /reload`：触发配置与凭据热重载。
+- `POST /test-match`：离线测试一条消息是否命中当前规则。
 
 ---
 
@@ -114,7 +133,7 @@ Host Service 仅监听 `127.0.0.1:9364`（可通过环境变量 `PORT` 覆盖）
 npm test
 ```
 
-全部测试完全离线（使用本地回环 socket 与假执行器），覆盖 protobuf 编解码与 Markdown → RichText（含 `inlineOnly` 降级）、RFC6455 WebSocket 帧与回环握手/心跳/分片、触发规则边界与防循环、完整消息编排与表情生命周期、耐久去重账本与单实例锁、Botmux 宿主 CLI 契约（9 个子命令）、Dashboard Settings 校验以及回环 HTTP 安全门控。
+全部测试完全离线（使用本地回环 socket 与假执行器 / 假网关），覆盖纯 JS QR 码生成、飞书 / Lark 扫码登录状态机（含多组织选租户、过期、取消与恶意跨站跳转拦截）、protobuf 编解码与 Markdown → RichText（含 `inlineOnly` 降级）、RFC6455 WebSocket 帧与回环握手/心跳/分片、触发规则边界与防循环、完整消息编排与表情生命周期、耐久去重账本与单实例锁、隐私友好会话发现、Botmux 宿主 CLI 契约（12 个子命令）、Dashboard Settings 校验以及回环 HTTP 安全门控。
 
 ---
 
