@@ -20,13 +20,14 @@
  * - Enforces a single active WebSocket listener per plugin home via `user-channel.lock`.
  */
 import { timingSafeEqual } from "node:crypto";
-import { watch } from "node:fs";
+import { realpathSync, watch } from "node:fs";
 import { unlink } from "node:fs/promises";
 import { createServer } from "node:http";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   defaultCredentialsPath,
+  getRuleWarnings,
   inspectCredentialsFile,
   readConfigFile,
   removeCredentialsFile,
@@ -37,7 +38,7 @@ import {
 import { acquireInstanceLock, MessageLedger } from "../core/ledger.js";
 import { ObservedChatsStore } from "../core/observed-chats.js";
 import { normalizeLoginRegion, QrLoginError, QrLoginManager } from "../core/qr-login.js";
-import { compileRules, DEFAULT_SUFFIX, matchMessage } from "../core/rules.js";
+import { compileRules, DEFAULT_SUFFIX, matchTestMessage } from "../core/rules.js";
 import { UserChannelEngine } from "../core/channel.js";
 
 const PORT = Number(process.env.PORT || 9364);
@@ -309,6 +310,7 @@ export function createUserChannelServer({
           loggedInAt: credsInfo.loggedInAt || "",
           reason: credsInfo.valid ? null : credsInfo.reason,
         },
+        warnings: getRuleWarnings(cfg, credsInfo.userId),
         login: loginManager.getState(),
         observedChats: observedChats.list(30),
         config: {
@@ -422,19 +424,12 @@ export function createUserChannelServer({
       } catch (err) {
         return sendJson(res, 400, { ok: false, error: err.message });
       }
-      const owner = String(body.owner || cfg.ownerId || "owner_self");
-      const msg = {
-        id: "dry_run_msg",
-        type: "TEXT",
-        text: String(body.text || ""),
-        sender: String(body.sender ?? owner),
-        chat: String(body.chat || ""),
-        mentions: Array.isArray(body.mentions) ? body.mentions : [],
-        atMe: Boolean(body.atMe),
-      };
+      const creds = await inspectCredentialsFile(resolveCredentialsPath(cfg, pluginHome));
+      const warnings = getRuleWarnings(cfg, creds.userId);
+      const owner = String(body.owner || cfg.ownerId || "");
       const tails = cfg.quoteFooter ? [cfg.suffix || DEFAULT_SUFFIX, cfg.quoteFooter] : [cfg.suffix || DEFAULT_SUFFIX];
-      const plan = matchMessage(msg, rules, owner, tails);
-      return sendJson(res, 200, { ok: true, matched: Boolean(plan), plan });
+      const plan = matchTestMessage(body, rules, owner, tails, { loginOwnerId: creds.userId });
+      return sendJson(res, 200, { ok: true, matched: Boolean(plan), plan, warnings });
     }
 
     return sendJson(res, 404, { error: "not_found" });
@@ -469,8 +464,18 @@ export function createUserChannelServer({
   return { server, ledger, observedChats, loginManager, reconcile, startService, stopService };
 }
 
-const isMain = Boolean(process.argv[1]) && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isMain) {
+function isMain() {
+  if (!process.argv[1]) return false;
+  try {
+    // BotMux can launch through an aliased home path (e.g. /home -> /data00).
+    // argv keeps the alias while import.meta.url may use the canonical path.
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
   const { server, startService, stopService } = createUserChannelServer();
   const shutdown = (sig) => {
     log("shutdown_signal", { signal: sig });

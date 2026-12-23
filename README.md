@@ -1,4 +1,4 @@
-# User Channel — Botmux 社区插件（v0.2.0）
+# User Channel — Botmux 社区插件（v0.2.1-dm.5）
 
 以**你本人的飞书 / Lark 身份**实时读取消息流、按有序规则唤醒对应的 Botmux Headless Agent，并以**本人身份**回复或原地改写原生 Markdown 富文本结果（附带 `OnIt` / Agent 徽章 / `DONE` 表情生命周期）。
 
@@ -27,12 +27,12 @@ Botmux 原生基于官方 Bot API，适合「一个 Agent 一个机器人、显�
 | 护栏 | 默认值 | 说明 |
 | --- | --- | --- |
 | 默认关闭 | `enabled: false` | 安装后不会建立任何连接，直到显式完成登录、配置 Agent 与规则并启用。 |
-| 仅响应本人 | `scope: "self"` | 默认只匹配自己发出的指令；响应他人（如「有人 @ 我」）必须显式设为 `scope: "any"`，并建议配合 `chats` / `senders` 白名单。**安全提示**：在 `scope: "any"` 下，他人消息会直接进入 Agent 提示词（存在提示词注入面），切勿在不可信群聊中对高权限 Agent 开启 `scope: "any"`。 |
+| 仅响应本人 | `scope: "self"` | 原有规则默认只匹配自己。使用 `scope: "any"` 或新增 `dm_mention`，会把他人消息交给 Agent；建议使用低权限、只读 Agent，可用 `chats` / `senders` 进一步限制。 |
 | 扫码重定向域名白名单 | 仅 `*.feishu.cn` / `*.larksuite.com` | 扫码登录手动处理跳转（`redirect: "manual"`），仅允许 HTTPS 且同区域官方域名，绝不向第三方主机泄露登录 Cookie。 |
 | 同群串行队列 | 按 `chatId` 串行 | 同一会话内连续命中的多条指令严格按顺序逐条执行与回写，避免并发交错或乱序；不同会话之间仍可并发处理。 |
 | 防循环保护 | `quoteFooter` / `suffix` | 任何以配置 AI 尾注或后缀结尾的消息都不会再次命中规则。 |
 | 持久去重账本 | `ledger.json` (`0600`) | 原子落盘记录已处理消息 ID（保留 30 天 / 最多 10,000 条），重启或重连不会重复执行。 |
-| 隐私友好会话发现 | `observed-chats.json` (`0600`) | 仅记录最近活跃会话的数字 ID 与计数，**不落盘任何聊天正文**，方便配置规则白名单。 |
+| 隐私友好会话发现 | `observed-chats.json` (`0600`) | 仅记录最近活跃会话的数字 ID、会话类型等元数据，**不落盘任何聊天正文**，方便配置规则白名单。 |
 | 单实例互斥锁 | `user-channel.lock` | 同一插件目录仅允许一个进程持有账号长连接，自动清理失效 PID 锁。 |
 | 私有凭据隔离 | `private/creds.json` (`0600`) | 目录 `0700`、文件 `0600`、拒绝符号链接；每次重连自动热重读，重新扫码或退出登录即时生效。 |
 | 回环 HTTP fail-closed | 强制 Bearer 校验 | `/status`、`/chats`、`/login/*`、`/logout`、`/reload`、`/test-match` 强制要求 `BOTMUX_PLUGIN_CARD_ACTION_TOKEN`（常量时间比较）；缺 token 时返回 `503`，同时拒绝非回环 `Host` 与任何 `Origin` 跨站请求。 |
@@ -65,6 +65,39 @@ npm run build
 botmux plugin install ./dist/user-channel
 botmux plugin enable user-channel
 ```
+
+### 从 v0.2.0 本地升级
+
+把安装包解压成 `user-channel/`，该目录应包含 `package.json` 和 `dist/`。在宿主终端执行：
+
+```bash
+botmux plugin service stop user-channel
+botmux plugin install ./user-channel
+botmux plugin service start user-channel
+```
+
+这里是同一个插件 ID 的覆盖安装，不要先 `uninstall`。升级不会自动开启新规则。安装包会隔离不同版本的 Dashboard 设置依赖，避免覆盖安装后仍加载旧模块。
+
+## 仅一对一私聊 @我
+
+在 **Dashboard → 插件 → User Channel → 新增规则**中选择 Agent，触发类型选 **`dm_mention（仅一对一私聊 @我）`**。保留已有的群聊规则；新规则只在一对一私聊中生效。
+
+- 只匹配真人用客户端直接 @ 当前扫码账号的文字或富文本，不区分谁发的，包括自己给自己发消息并 @ 自己。普通私聊、手打 `@名字`、机器人和群聊不命中这条规则。
+- 新规则的 `scope` 固定为 `any`、回写固定为 `send`。两个白名单可留空，不用预先收集私聊 ID；填了则作为额外限制。没有证据证明是单聊、真人或 @ 到本人的消息不处理。
+- 只把触发消息交给 BotMux Agent，不附带同一私聊的其他消息。回复由现有用户通道发回原私聊，保留 AI 尾注。
+- 缺少登录账号的 `user_id` 时，Dashboard 和 CLI 会提示 `dm_mention` 暂不可用。这不影响其他规则；扫码或导入带 `user_id` 的有效凭据后即可恢复。手动设置 `owner_id` 不会代替登录账号 ID。
+- 离线试跑只能验证规则；实际仍依赖飞书客户端生成真正的 @、推送带有会话类型和提及元数据。可在一对一私聊对照发两条消息（手打 @名字、从客户端 @ 候选中选人），确认只有后者触发。
+
+CLI 等价操作（将 `coder` 换成已配置的回复 Agent）：
+
+```bash
+botmux user-channel:rule-add --name dm-at-me --agent coder --dm-mention
+botmux user-channel:test-match --chat-type p2p --at-me --text '请帮我确认一个问题'
+```
+
+用 CLI 把已有的 `dm_mention` 改为指令、普通提及或关键词时，新触发器默认恢复 `scope:self`。需要允许他人触发时，请显式指定 `--scope any`。
+
+协议依据（仅参考字段与枚举，无运行时依赖）：[`lark-bridge 0.6.0`](https://pypi.org/project/lark-bridge/0.6.0/) 的 `Message.chatType`/`FromType`；[`feishu-user-plugin 1.4.1`](https://www.npmjs.com/package/feishu-user-plugin/v/1.4.1) 的 `MessageEntity`、`TextContent` 和 `RichText`。
 
 ---
 

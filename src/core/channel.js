@@ -93,7 +93,7 @@ export class UserChannelEngine {
       this.stats.messagesObserved += 1;
       const chat = String(msg.chat || "");
       if (chat && this.observedChats) {
-        this.observedChats.record(chat, { isOwner: owners.has(String(msg.sender || "")) });
+        this.observedChats.record(chat, { isOwner: owners.has(String(msg.sender || "")), chatType: msg.chatType });
       }
       let bucket = this.recentByChat.get(chat);
       if (!bucket) {
@@ -150,7 +150,7 @@ export class UserChannelEngine {
     const tails = quoteFooter ? [suffix, quoteFooter] : [suffix];
 
     for (const msg of messages) {
-      const plan = matchMessage(msg, this.rules, owners, tails);
+      const plan = matchMessage(msg, this.rules, owners, tails, { loginOwnerId: this._credentials?.user_id });
       if (!plan) continue;
       let claimed = true;
       try {
@@ -215,7 +215,7 @@ export class UserChannelEngine {
         await this.client.editText(this._credentials, msgId, editProgressText, { markdown: false }).catch(() => {});
       }
 
-      const fullPrompt = this._withContext(message, plan.prompt);
+      const fullPrompt = plan.useChatContext === false ? plan.prompt : this._withContext(message, plan.prompt);
       const replyText = await this.executor(spec, fullPrompt);
       const hasReply = Boolean(String(replyText || "").trim());
       const baseBody = (hasReply ? String(replyText) : "(No response from agent)").trimEnd();

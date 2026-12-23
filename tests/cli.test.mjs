@@ -179,6 +179,21 @@ test("all 12 CLI commands run via host contract, including login, logout, chats,
   assert.equal(matchRes.plan.agent, "coder");
   assert.equal(matchRes.plan.prompt, "fix bug");
 
+  assert.match(
+    await run("user-channel:rule-add", ["--name", "dm-at", "--agent", "coder", "--dm-mention"]),
+    /已新增规则 dm-at/
+  );
+  const dmTest = (args) => run("user-channel:test-match", ["--text", "@我 帮我检查", ...args]).then(JSON.parse);
+  assert.equal((await dmTest(["--chat-type", "p2p", "--at-me"])).plan.rule, "dm-at");
+  assert.equal((await dmTest(["--chat-type", "p2p"])).matched, false);
+  assert.equal((await dmTest(["--chat-type", "group", "--at-me"])).matched, false);
+  assert.equal((await dmTest(["--chat-type", "p2p", "--sender", "u_1", "--at-me"])).plan?.rule, "dm-at");
+  assert.equal((await dmTest(["--chat-type", "p2p", "--sender", "u_1"])).matched, false);
+  assert.match(
+    await run("user-channel:rule-add", ["--name", "dm-edit", "--agent", "coder", "--dm-mention", "--reply", "edit"]),
+    /dm_mention requires scope=any and reply=send/
+  );
+
   // 7. Status & rules never echo secrets
   const statusStr = await run("user-channel:status");
   assert.equal(statusStr.includes("opaque_secret"), false);
@@ -188,9 +203,79 @@ test("all 12 CLI commands run via host contract, including login, logout, chats,
   assert.equal(status.observedChatsCount, 1);
 
   const rulesOut = JSON.parse(await run("user-channel:rules"));
-  assert.equal(rulesOut.rules.length, 1);
+  assert.deepEqual(rulesOut.rules.map(({ on }) => on), [{ command: "/coder" }, { dm_mention: "me" }]);
+  assert.deepEqual(rulesOut.rules[1].chats, []);
+  assert.deepEqual(rulesOut.rules[1].senders, []);
 
   // 8. Remove rule & agent
   assert.match(await run("user-channel:rule-remove", ["r1"]), /已删除规则 r1/);
+  assert.match(await run("user-channel:rule-remove", ["dm-at"]), /已删除规则 dm-at/);
   assert.match(await run("user-channel:agent-remove", ["coder"]), /已移除 Agent coder/);
+});
+
+test("changing a DM mention to a legacy trigger requires an explicit opt-in to scope any", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "user-channel-rule-scope-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const api = makeHostApi(home);
+  const run = (cmd, args) => dispatchHostCli(cliCommands, home, api, cmd, args, { pluginHome: home });
+  const original = {
+    agents: { coder: { botId: "cli_a1b2c3d4e5f60001" } },
+    rules: [
+      { name: "dm-at", agent: "coder", on: { dm_mention: "me" }, scope: "any", reply: "send" },
+      { name: "other", agent: "coder", on: { command: "/other" }, scope: "any", chats: ["allowed"] },
+    ],
+  };
+
+  for (const trigger of [["--command", "/inspect"], ["--mention"], ["--keyword", "inspect"]]) {
+    api.config.replace(original);
+    assert.match(await run("user-channel:rule-add", ["--name", "dm-at", ...trigger]), /已更新规则 dm-at/);
+    assert.equal(api.config.get().rules[0].scope, "self");
+    assert.equal(api.config.get().rules[1].name, "other", "rule order is unchanged");
+  }
+  api.config.replace(original);
+  await run("user-channel:rule-add", ["--name", "dm-at", "--command", "/inspect", "--scope", "any"]);
+  assert.equal(api.config.get().rules[0].scope, "any");
+  await run("user-channel:rule-add", ["--name", "other", "--description", "updated"]);
+  assert.equal(api.config.get().rules[1].scope, "any", "ordinary rule edits retain their scope");
+  assert.deepEqual(api.config.get().rules[1].chats, ["allowed"]);
+});
+
+test("CLI warns when a DM mention has no login user ID and does not synthesize a successful match", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "user-channel-missing-id-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const api = makeHostApi(home);
+  const run = (cmd, args) => dispatchHostCli(cliCommands, home, api, cmd, args, { pluginHome: home });
+  api.config.replace({
+    ownerId: "legacy_alias",
+    agents: { coder: { botId: "cli_a1b2c3d4e5f60001" } },
+    rules: [{ name: "legacy", agent: "coder", on: { command: "/legacy" } }],
+  });
+  const credentials = { cookies: { session: "fixture_secret" }, device_id: "fixture_device" };
+  await installCredentialsFile(home, credentials);
+  const added = await run("user-channel:rule-add", ["--name", "dm-at", "--agent", "coder", "--dm-mention"]);
+  assert.match(added, /已新增规则 dm-at/);
+  assert.match(added, /user_id/);
+  const enabled = await run("user-channel:configure", ["--enable"]);
+  assert.match(enabled, /enabled=true/);
+  assert.match(enabled, /user_id/);
+
+  const testDm = (args = []) =>
+    run("user-channel:test-match", ["--chat-type", "p2p", "--at-me", "--text", "检查", ...args]).then(JSON.parse);
+  const missing = await testDm();
+  assert.equal(missing.matched, false);
+  assert.equal(missing.plan, null);
+  assert.equal(missing.warnings[0].code, "dm_mention_missing_user_id");
+  assert.equal(JSON.stringify(missing).includes("fixture_secret"), false);
+  const status = JSON.parse(await run("user-channel:status"));
+  assert.equal(status.credentials.valid, true, "valid session is not invalidated by the missing ID");
+  assert.deepEqual(status.warnings, missing.warnings);
+  const legacy = JSON.parse(await run("user-channel:test-match", ["--text", "/legacy check"]));
+  assert.equal(legacy.plan.rule, "legacy");
+
+  await installCredentialsFile(home, { ...credentials, user_id: "  " });
+  assert.equal((await testDm()).matched, false);
+  await installCredentialsFile(home, { ...credentials, user_id: "login_owner" });
+  const ready = await testDm(["--sender", "login_owner"]);
+  assert.equal(ready.plan.rule, "dm-at");
+  assert.deepEqual(ready.warnings, []);
 });

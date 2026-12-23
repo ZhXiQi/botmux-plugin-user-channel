@@ -14,13 +14,14 @@ import {
   APP_ID_RE,
   RULE_NAME_RE,
   defaultCredentialsPath,
+  getRuleWarnings,
   normalizeAgentSpec,
   normalizeConfig,
   normalizeRuleEntry,
   resolveCredentialsPath,
   validateConfig,
 } from "../core/config.js";
-import { COMMAND_RE, SCOPES, REPLY_MODES } from "../core/rules.js";
+import { COMMAND_RE, DM_MENTION, SCOPES, REPLY_MODES, isMentionTrigger } from "../core/rules.js";
 
 function readRaw(api) {
   return normalizeConfig(api.config.get() || {});
@@ -89,8 +90,8 @@ function serializeRules(rules) {
       name: r.name,
       agent: r.agent,
       trigger_kind: triggerKind,
-      trigger_value: triggerKind === "mention" ? "me" : String(triggerValue || ""),
-      scope: r.scope || "self",
+      trigger_value: isMentionTrigger(triggerKind) ? "me" : String(triggerValue || ""),
+      scope: r.scope || (triggerKind === DM_MENTION ? "any" : "self"),
       reply: r.reply || "send",
       chats: (r.chats || []).join("\n"),
       senders: (r.senders || []).join("\n"),
@@ -103,13 +104,15 @@ export function getSettings(api) {
   const cfg = readRaw(api);
   const pluginHome = resolvePluginHome(api);
   const credsPath = resolveCredentialsPath(cfg, pluginHome);
+  const credentials = inspectCredentialsSync(credsPath);
   return {
     enabled: cfg.enabled,
     region: cfg.region,
     owner_id: cfg.ownerId,
     credentials_path: cfg.credentialsPath,
     default_credentials_path: pluginHome ? defaultCredentialsPath(pluginHome) : "",
-    credentials_status: inspectCredentialsSync(credsPath),
+    credentials_status: credentials,
+    warnings: getRuleWarnings(cfg, credentials.user_id),
     context_messages: cfg.contextMessages,
     quote_footer: cfg.quoteFooter,
     suffix: cfg.suffix,
@@ -201,15 +204,22 @@ function parseIncomingRules(rawRules, currentRules, validAgents, rejected) {
         continue;
       }
       on = { keyword: rawVal };
-    } else if (kind === "mention") {
-      on = { mention: "me" };
+    } else if (isMentionTrigger(kind)) {
+      on = { [kind]: "me" };
     } else {
       rejected.push(`rule "${name}": unknown trigger_kind "${kind}"`);
       continue;
     }
 
-    const scope = SCOPES.includes(String(item.scope || "self")) ? String(item.scope || "self") : "self";
-    const reply = REPLY_MODES.includes(String(item.reply || "send")) ? String(item.reply || "send") : "send";
+    const defaultScope = kind === DM_MENTION ? "any" : "self";
+    const rawScope = String(item.scope || defaultScope);
+    const rawReply = String(item.reply || "send");
+    if (kind === DM_MENTION && (rawScope !== "any" || rawReply !== "send")) {
+      rejected.push(`rule "${name}": dm_mention requires scope=any and reply=send`);
+      continue;
+    }
+    const scope = SCOPES.includes(rawScope) ? rawScope : defaultScope;
+    const reply = REPLY_MODES.includes(rawReply) ? rawReply : "send";
 
     seenNames.add(name);
     out.push(

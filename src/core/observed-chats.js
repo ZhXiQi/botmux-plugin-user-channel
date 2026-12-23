@@ -1,14 +1,16 @@
 /**
- * Privacy-preserving bounded store of recently observed chat IDs.
+ * Privacy-preserving bounded store of recently observed conversation metadata.
  *
  * Helps users discover numeric Feishu/Lark chat IDs for rule allowlists without
  * inspecting browser DevTools. Never persists message text or sender secrets;
- * stores only `{ chatId, lastSeenAt, messageCount, hasOwnerMessage }` in a
+ * stores only `{ chatId, chatType?, lastSeenAt, messageCount, hasOwnerMessage }` in a
  * `0600` JSON file capped at `maxEntries`.
  */
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
+
+const CHAT_TYPES = new Set(["p2p", "group", "topic_group"]);
 
 export class ObservedChatsStore {
   constructor(filePath, { maxEntries = 100, flushDelayMs = 3_000 } = {}) {
@@ -36,6 +38,7 @@ export class ObservedChatsStore {
           lastSeenAt: Number(item.lastSeenAt) || 0,
           messageCount: Math.max(1, Number(item.messageCount) || 1),
           hasOwnerMessage: Boolean(item.hasOwnerMessage),
+          ...(CHAT_TYPES.has(item.chatType) ? { chatType: item.chatType } : {}),
         });
       }
       this._prune();
@@ -44,15 +47,17 @@ export class ObservedChatsStore {
     }
   }
 
-  record(chatId, { isOwner = false, ts = Date.now() } = {}) {
+  record(chatId, { isOwner = false, ts = Date.now(), chatType } = {}) {
     const id = String(chatId || "").trim();
     if (!id) return;
     const prev = this._map.get(id);
+    const knownType = CHAT_TYPES.has(chatType) ? chatType : prev?.chatType;
     const next = {
       chatId: id,
       lastSeenAt: Math.max(prev?.lastSeenAt || 0, Number(ts) || Date.now()),
       messageCount: (prev?.messageCount || 0) + 1,
       hasOwnerMessage: Boolean(prev?.hasOwnerMessage || isOwner),
+      ...(knownType ? { chatType: knownType } : {}),
     };
     this._map.set(id, next);
     this._prune();

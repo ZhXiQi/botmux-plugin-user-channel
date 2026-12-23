@@ -14,6 +14,7 @@ import {
   APP_ID_RE,
   RULE_NAME_RE,
   defaultCredentialsPath,
+  getRuleWarnings,
   inspectCredentialsFile,
   installCredentialsFile,
   normalizeAgentSpec,
@@ -27,7 +28,7 @@ import { MessageLedger } from "../core/ledger.js";
 import { readObservedChatsFile } from "../core/observed-chats.js";
 import { normalizeLoginRegion, QrLoginSession } from "../core/qr-login.js";
 import { renderQrSvg } from "../core/qr.js";
-import { COMMAND_RE, compileRules, DEFAULT_SUFFIX, matchMessage } from "../core/rules.js";
+import { COMMAND_RE, compileRules, DEFAULT_SUFFIX, DM_MENTION, matchTestMessage } from "../core/rules.js";
 
 const DEFAULT_SERVICE_PORT = 9364;
 
@@ -53,6 +54,11 @@ function getArgs(ctx) {
 
 function getConfig(ctx, api) {
   return normalizeConfig(resolveApi(ctx, api).config.get() || {});
+}
+
+async function ruleWarningText(cfg, home) {
+  const creds = await inspectCredentialsFile(resolveCredentialsPath(cfg, home));
+  return getRuleWarnings(cfg, creds.userId).map(({ message }) => `\n注意：${message}`).join("");
 }
 
 function parseFlags(args) {
@@ -168,6 +174,7 @@ export default {
             loggedInAt: creds.loggedInAt || "",
             reason: creds.valid ? null : creds.reason,
           },
+          warnings: getRuleWarnings(cfg, creds.userId),
           observedChatsCount: observedChats.length,
           ledgerSize: await ledger.size(),
         },
@@ -395,7 +402,8 @@ export default {
         return `配置校验失败：${errors.join("；")}`;
       }
       hostApi.config.replace(normalized);
-      return `已更新配置：enabled=${normalized.enabled}, region=${normalized.region}, agents=${Object.keys(normalized.agents).length}, rules=${normalized.rules.length}, context=${normalized.contextMessages}`;
+      const warning = normalized.enabled ? await ruleWarningText(normalized, resolvePluginHome(ctx, api)) : "";
+      return `已更新配置：enabled=${normalized.enabled}, region=${normalized.region}, agents=${Object.keys(normalized.agents).length}, rules=${normalized.rules.length}, context=${normalized.contextMessages}${warning}`;
     },
   },
 
@@ -473,7 +481,7 @@ export default {
 
   "user-channel:rule-add": {
     description:
-      "新增或更新触发规则：user-channel:rule-add --name <id> --agent <agent> (--command /cmd | --mention | --keyword <text>) [--scope self|any] [--reply send|edit] [--chats id1,id2] [--senders id1,id2] [--description <text>]",
+      "新增或更新触发规则：user-channel:rule-add --name <id> --agent <agent> (--command /cmd | --mention | --dm-mention | --keyword <text>) [--scope self|any] [--reply send|edit] [--chats id1,id2] [--senders id1,id2] [--description <text>]",
     async run(ctx, api) {
       const { flags } = parseFlags(getArgs(ctx));
       const hostApi = resolveApi(ctx, api);
@@ -489,13 +497,17 @@ export default {
       }
 
       const triggers = [];
+      if (flags["dm-mention"] !== undefined && flags["dm-mention"] !== true) {
+        return "--dm-mention 不接受参数";
+      }
       if (flags.command !== undefined && flags.command !== true) triggers.push(["command", String(flags.command).trim()]);
       if (flags.mention) triggers.push(["mention", "me"]);
+      if (flags["dm-mention"] === true) triggers.push([DM_MENTION, "me"]);
       if (flags.keyword !== undefined && flags.keyword !== true) triggers.push(["keyword", String(flags.keyword).trim()]);
 
       let on = existing?.on || {};
       if (triggers.length > 1) {
-        return "只能指定一种触发器（--command / --mention / --keyword 三选一）";
+        return "只能指定一种触发器（--command / --mention / --dm-mention / --keyword）";
       }
       if (triggers.length === 1) {
         const [kind, val] = triggers[0];
@@ -505,26 +517,33 @@ export default {
         on = { [kind]: val };
       }
 
+      const isDmMention = Object.hasOwn(on, DM_MENTION);
+      const wasDmMention = existing && Object.hasOwn(existing.on, DM_MENTION);
+      // `any` is mandatory for a DM mention, not an opt-in for other triggers.
+      const defaultScope = isDmMention ? "any" : (wasDmMention ? "self" : existing?.scope || "self");
+      const scope = flags.scope ? String(flags.scope).trim() : defaultScope;
+      const reply = flags.reply ? String(flags.reply).trim() : (isDmMention ? "send" : existing?.reply || "send");
       const nextRule = normalizeRuleEntry({
         ...(existing || {}),
         name,
         agent,
         on,
-        scope: flags.scope ? String(flags.scope).trim() : (existing?.scope || "self"),
-        reply: flags.reply ? String(flags.reply).trim() : (existing?.reply || "send"),
+        scope,
+        reply,
         chats: flags.chats !== undefined ? splitCsv(flags.chats) : (existing?.chats || []),
         senders: flags.senders !== undefined ? splitCsv(flags.senders) : (existing?.senders || []),
         description: flags.description !== undefined ? String(flags.description) : (existing?.description || ""),
       });
 
-      const others = current.rules.filter((r) => r.name !== name);
-      const nextCfg = normalizeConfig({ ...current, rules: [...others, nextRule] });
+      const rules = existing ? current.rules.map((r) => r.name === name ? nextRule : r) : [...current.rules, nextRule];
+      const nextCfg = normalizeConfig({ ...current, rules });
       const errors = validateConfig(nextCfg);
       if (errors.length) {
         return `规则校验失败：${errors.join("；")}`;
       }
       hostApi.config.replace(nextCfg);
-      return `已${existing ? "更新" : "新增"}规则 ${nextRule.name} -> agent=${nextRule.agent}（on=${JSON.stringify(nextRule.on)}, scope=${nextRule.scope}, reply=${nextRule.reply}）。`;
+      const warning = isDmMention ? await ruleWarningText(nextCfg, resolvePluginHome(ctx, api)) : "";
+      return `已${existing ? "更新" : "新增"}规则 ${nextRule.name} -> agent=${nextRule.agent}（on=${JSON.stringify(nextRule.on)}, scope=${nextRule.scope}, reply=${nextRule.reply}）。${warning}`;
     },
   },
 
@@ -585,7 +604,7 @@ export default {
 
   "user-channel:test-match": {
     description:
-      "离线测试规则命中结果（不联网、不唤醒 Agent）：user-channel:test-match --text <消息正文> [--sender <id>] [--chat <id>] [--at-me]",
+      "离线测试规则命中结果（不联网、不唤醒 Agent）：user-channel:test-match --text <消息正文> [--sender <id>] [--chat <id>] [--chat-type p2p|group|topic_group] [--at-me]",
     async run(ctx, api) {
       const { flags } = parseFlags(getArgs(ctx));
       const cfg = getConfig(ctx, api);
@@ -595,19 +614,18 @@ export default {
       } catch (err) {
         return `规则配置无效：${err.message}`;
       }
-      const owner = cfg.ownerId || "owner_self";
-      const msg = {
-        id: "cli_dry_run",
-        type: "TEXT",
-        text: String(flags.text === true ? "" : flags.text || ""),
-        sender: String(flags.sender !== undefined ? flags.sender : owner),
-        chat: String(flags.chat || ""),
-        mentions: [],
-        atMe: Boolean(flags["at-me"]),
-      };
+      const home = resolvePluginHome(ctx, api);
+      const creds = await inspectCredentialsFile(resolveCredentialsPath(cfg, home));
+      const warnings = getRuleWarnings(cfg, creds.userId);
       const tails = cfg.quoteFooter ? [cfg.suffix || DEFAULT_SUFFIX, cfg.quoteFooter] : [cfg.suffix || DEFAULT_SUFFIX];
-      const plan = matchMessage(msg, rules, owner, tails);
-      return JSON.stringify({ matched: Boolean(plan), plan }, null, 2);
+      const plan = matchTestMessage({
+        text: flags.text === true ? "" : flags.text,
+        chat: flags.chat,
+        sender: flags.sender,
+        chatType: flags["chat-type"],
+        atMe: flags["at-me"] === true,
+      }, rules, cfg.ownerId, tails, { loginOwnerId: creds.userId });
+      return JSON.stringify({ matched: Boolean(plan), plan, warnings }, null, 2);
     },
   },
 };

@@ -5,16 +5,24 @@
  * - `scope` defaults to `"self"` (only reacts to the owner's own messages).
  * - `scope: "any"` explicitly opts into matching messages from other senders
  *   (e.g. when someone `@` mentions the owner in an allowlisted chat).
+ * - `dm_mention` needs a confirmed P2P chat, a human sender (including the
+ *   owner), and a direct mention of the active login identity. Missing
+ *   metadata never implies a match.
  * - Messages ending with the configured AI reply suffix or quote footer never trigger,
  *   preventing self-trigger loops.
  * - Rules are evaluated strictly in configured order (first match wins).
  */
 
-export const TRIGGER_KINDS = Object.freeze(["command", "mention", "keyword"]);
+export const DM_MENTION = "dm_mention";
+export const TRIGGER_KINDS = Object.freeze(["command", "mention", DM_MENTION, "keyword"]);
 export const SCOPES = Object.freeze(["self", "any"]);
 export const REPLY_MODES = Object.freeze(["send", "edit"]);
 export const DEFAULT_SUFFIX = "\n\n> 🤖 AI Reply";
 export const COMMAND_RE = /^\/[a-z0-9][a-z0-9_-]{0,31}$/;
+
+export function isMentionTrigger(kind) {
+  return kind === "mention" || kind === DM_MENTION;
+}
 
 const BOUNDARY_CHARS = new Set(["", " ", "\t", "\n", ":", "："]);
 
@@ -41,13 +49,26 @@ function suffixList(suffix) {
   return list.map((s) => String(s || "").trim()).filter(Boolean);
 }
 
+function mentionTargets(message) {
+  return Array.isArray(message?.mentions) ? message.mentions : [];
+}
+
 function mentionsOwner(message, owners) {
-  const mentions = Array.isArray(message?.mentions) ? message.mentions : [];
-  for (const m of mentions) {
-    const id = String(m?.id || "").trim();
-    if (id && owners.has(id)) return true;
-  }
-  return Boolean(message?.atMe || message?.at_me);
+  const legacy = Array.isArray(message?.legacyMentionIds) ? message.legacyMentionIds : [];
+  return mentionTargets(message).some((m) => owners.has(String(m?.id || "").trim()))
+    || legacy.some((id) => owners.has(String(id).trim()))
+    || Boolean(message?.atMe || message?.at_me);
+}
+
+function isDirectMessageMention(message, loginOwnerId) {
+  const sender = String(message?.sender || "").trim();
+  // Use the active login identity, not the configurable legacy owner alias.
+  return Boolean(
+    loginOwnerId && sender
+    && String(message?.chat || "").trim()
+    && message.chatType === "p2p" && message.senderType === "user" && !message.deleted
+    && mentionTargets(message).some((m) => m?.id === loginOwnerId)
+  );
 }
 
 export class CompiledRule {
@@ -130,16 +151,22 @@ export function compileRule(raw, index = 0) {
       throw new RuleError(`${name}: keyword cannot be empty`);
     }
   } else {
+    if (kind === DM_MENTION && rawValue !== "me") {
+      throw new RuleError(`${name}: dm_mention must be "me"`);
+    }
     value = "me";
   }
 
-  const scope = String(raw.scope || "self").trim();
+  const scope = String(raw.scope || (kind === DM_MENTION ? "any" : "self")).trim();
   if (!SCOPES.includes(scope)) {
     throw new RuleError(`${name}: scope must be self or any`);
   }
-  const reply = String(raw.reply || (scope === "self" ? "send" : "send")).trim();
+  const reply = String(raw.reply || "send").trim();
   if (!REPLY_MODES.includes(reply)) {
     throw new RuleError(`${name}: reply must be send or edit`);
+  }
+  if (kind === DM_MENTION && (scope !== "any" || reply !== "send")) {
+    throw new RuleError(`${name}: dm_mention requires scope=any and reply=send`);
   }
 
   const chats = Array.isArray(raw.chats) ? raw.chats.map((c) => String(c).trim()).filter(Boolean) : [];
@@ -173,7 +200,7 @@ export function compileRules(config) {
   return compiled;
 }
 
-export function matchMessage(message, rules, owner, suffix = DEFAULT_SUFFIX) {
+export function matchMessage(message, rules, owner, suffix = DEFAULT_SUFFIX, { loginOwnerId = "" } = {}) {
   const msgType = message?.type;
   if (msgType !== "TEXT" && msgType !== "POST") {
     return null;
@@ -186,9 +213,11 @@ export function matchMessage(message, rules, owner, suffix = DEFAULT_SUFFIX) {
     }
   }
   const owners = ownerSet(owner);
+  const loginOwner = String(loginOwnerId || "").trim();
   for (const rule of rules) {
     if (!rule.allows(message, owners)) continue;
     if (rule.kind === "mention" && !mentionsOwner(message, owners)) continue;
+    if (rule.kind === DM_MENTION && !isDirectMessageMention(message, loginOwner)) continue;
     if (rule.kind === "keyword" && !text.includes(rule.value)) continue;
     const prompt = rule.promptFor(message);
     if (prompt === null) continue;
@@ -198,7 +227,27 @@ export function matchMessage(message, rules, owner, suffix = DEFAULT_SUFFIX) {
       prompt,
       reply: rule.reply,
       command: rule.kind === "command" ? rule.value : "",
+      ...(rule.kind === DM_MENTION ? { useChatContext: false } : {}),
     };
   }
   return null;
+}
+
+// Simulate the message, not the login identity needed by dm_mention.
+export function matchTestMessage(input, rules, owner, suffix, { loginOwnerId = "" } = {}) {
+  const { text, chat, chatType, sender, mentions, atMe } = input;
+  const isDm = chatType === "p2p";
+  const isAtMe = atMe === true;
+  const loginOwner = String(loginOwnerId || "").trim();
+  const simulatedOwner = owner || loginOwner || "owner_self";
+  return matchMessage({
+    type: "TEXT",
+    text: String(text ?? ""),
+    chat: String(chat || (isDm ? "dry_run_chat" : "")),
+    chatType,
+    sender: String(sender ?? (isDm ? "dry_run_peer" : simulatedOwner)),
+    senderType: "user",
+    mentions: [...(Array.isArray(mentions) ? mentions : []), ...(isAtMe && loginOwner ? [{ id: loginOwner }] : [])],
+    atMe: isAtMe,
+  }, rules, [simulatedOwner, loginOwner], suffix, { loginOwnerId: loginOwner });
 }

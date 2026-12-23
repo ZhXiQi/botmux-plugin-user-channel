@@ -31,6 +31,11 @@ export const TAG_HR = 32;
 export const MSG_TYPE_POST = 2;
 export const MSG_TYPE_TEXT = 4;
 
+// MessageEntity fields 7 (FromType) and 46 (ChatType), cross-checked against
+// lark-bridge 0.6.0 and feishu-user-plugin 1.4.1. Never infer P2P from chat IDs.
+const CHAT_TYPES = { 1: "p2p", 2: "group", 3: "topic_group" };
+const SENDER_TYPES = { 1: "user", 2: "bot" };
+
 export const CMD_ACK = 1;
 export const CMD_HEARTBEAT = 4;
 export const CMD_PUT_MESSAGE = 5;
@@ -515,27 +520,10 @@ function asString(value) {
   return Buffer.isBuffer(value) ? value.toString("utf8") : "";
 }
 
-function mentionsOf(contentBuf) {
-  const parsed = decodeFields(contentBuf);
-  const richRaw = getField(parsed, 3) || getField(parsed, 2);
-  if (!Buffer.isBuffer(richRaw)) return [];
-  const rich = decodeFields(richRaw);
-  const ids = [];
-  for (const f of [6, 12]) {
-    for (const val of getAllFields(rich, f)) {
-      if (Buffer.isBuffer(val)) {
-        ids.push({ id: val.toString("utf8") });
-      }
-    }
-  }
-  return ids;
-}
-
-function extractRichElements(richFields) {
+function richDictionary(richFields) {
   const elementsRaw = getField(richFields, 3);
-  if (!Buffer.isBuffer(elementsRaw)) return "";
   const dictionary = new Map();
-  const order = [];
+  if (!Buffer.isBuffer(elementsRaw)) return dictionary;
   for (const [field, entry] of decodeFields(elementsRaw)) {
     if (field !== 1 || !Buffer.isBuffer(entry)) continue;
     const pair = decodeFields(entry);
@@ -543,10 +531,37 @@ function extractRichElements(richFields) {
     const val = getField(pair, 2);
     if (key && Buffer.isBuffer(val)) {
       dictionary.set(key, val);
-      order.push(key);
     }
   }
+  return dictionary;
+}
+
+function mentionsOf(richFields, dictionary) {
+  // RichText.atIds / mentionIds are element references, not user IDs.
+  // Only a real AT element with AtProperty.userId proves a direct mention.
+  const refs = new Set([...getAllFields(richFields, 6), ...getAllFields(richFields, 12)].map(asString));
+  refs.delete("");
+  const ids = new Set();
+  const legacyMentionIds = [];
+  for (const ref of refs) {
+    const raw = dictionary.get(ref);
+    if (!raw) {
+      // Preserve v0.2.0's original mention-rule fallback, not for dm_mention.
+      legacyMentionIds.push(ref);
+      continue;
+    }
+    const element = decodeFields(raw);
+    const property = getField(element, 3);
+    if (getField(element, 1) !== BigInt(TAG_AT) || !Buffer.isBuffer(property)) continue;
+    const target = asString(getField(decodeFields(property), 1)).trim();
+    if (target) ids.add(target);
+  }
+  return { mentions: [...ids].map((id) => ({ id })), legacyMentionIds };
+}
+
+function extractRichElements(richFields, dictionary) {
   if (dictionary.size === 0) return "";
+  const order = [...dictionary.keys()];
   const elementIds = getAllFields(richFields, 1)
     .filter((v) => Buffer.isBuffer(v))
     .map((v) => v.toString("utf8"));
@@ -595,21 +610,33 @@ function extractRichElements(richFields) {
   return parts.join("").replace(/\n+$/, "");
 }
 
-function textOf(contentBuf) {
-  const parsed = decodeFields(contentBuf);
-  const rich = getField(parsed, 3) || getField(parsed, 2);
-  if (Buffer.isBuffer(rich)) {
-    const richFields = decodeFields(rich);
-    const extracted = extractRichElements(richFields);
-    if (extracted) return extracted;
-    const inner = getField(richFields, 2);
-    if (Buffer.isBuffer(inner)) {
-      const text = inner.toString("utf8");
-      if (text) return text;
+function decodeMessageContent(contentBuf, type) {
+  const empty = { text: "", mentions: [], legacyMentionIds: [] };
+  if (!contentBuf.length || (type !== MSG_TYPE_TEXT && type !== MSG_TYPE_POST)) return empty;
+  let parsed;
+  try {
+    parsed = decodeFields(contentBuf);
+  } catch {
+    return empty;
+  }
+  const plain = asString(getField(parsed, 1));
+  // POST Content.richText is field 14; TEXT TextContent.richText is field 3.
+  const richFieldOrder = type === MSG_TYPE_POST ? [14, 3, 2] : [3, 2];
+  for (const field of richFieldOrder) {
+    const raw = getField(parsed, field);
+    if (!Buffer.isBuffer(raw) || !raw.length) continue;
+    try {
+      const rich = decodeFields(raw);
+      const dictionary = richDictionary(rich);
+      return {
+        text: extractRichElements(rich, dictionary) || asString(getField(rich, 2)) || plain,
+        ...mentionsOf(rich, dictionary),
+      };
+    } catch {
+      // A malformed message body must not discard the other messages in this push.
     }
   }
-  const plain = getField(parsed, 1);
-  return Buffer.isBuffer(plain) ? plain.toString("utf8") : "";
+  return { ...empty, text: plain };
 }
 
 export function decodePacket(raw) {
@@ -697,19 +724,24 @@ export function decodePush(payloadRaw) {
     if (!Buffer.isBuffer(body)) continue;
     const msg = decodeFields(body);
     const msgId = asString(getField(msg, 1));
+    const type = Number(getField(msg, 2, 0n));
     const content = getField(msg, 5);
     const contentBuf = Buffer.isBuffer(content) ? content : Buffer.alloc(0);
+    const chatType = getField(msg, 46);
+    const senderType = getField(msg, 7);
     messages.push({
       id: msgId,
-      type: Number(getField(msg, 2, 0n)),
+      type,
       sender: asString(getField(msg, 3)),
+      senderType: typeof senderType === "bigint" ? SENDER_TYPES[senderType] || "unknown" : "unknown",
       at: Number(getField(msg, 4, 0n)) / 1000,
       root: asString(getField(msg, 8)),
       parent: asString(getField(msg, 9)),
       chat: asString(getField(msg, 10)),
+      chatType: typeof chatType === "bigint" ? CHAT_TYPES[chatType] || "unknown" : "unknown",
+      deleted: getField(msg, 6) === 2n || getField(msg, 23) === 1n || getField(msg, 41) === 1n,
       position: Number(getField(msg, 13, 0n)),
-      text: contentBuf.length ? textOf(contentBuf) : "",
-      mentions: contentBuf.length ? mentionsOf(contentBuf) : [],
+      ...decodeMessageContent(contentBuf, type),
       atMe: atMeIds.has(msgId) || atMeIds.has(mapKey),
     });
   }

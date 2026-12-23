@@ -10,6 +10,7 @@ import { runHeadlessAgent } from "../src/core/executor.js";
 import { FeishuUserClient } from "../src/core/client.js";
 import { UserChannelEngine } from "../src/core/channel.js";
 import * as wire from "../src/core/wire.js";
+import { OWNER, CHAT, MSG, pushEntry } from "./fixtures/push.mjs";
 
 function makeTempDir(t) {
   const dir = mkdtempSync(join(tmpdir(), "user-channel-test-"));
@@ -228,6 +229,70 @@ test("UserChannelEngine observes context, deduplicates messages, runs emoji life
     events.map((e) => `${e.op}:${e.key || e.text}`),
     ["react:HAMMER", "react:OnIt", "edit:Working...", "edit:**Done**", "unreact:OnIt", "react:DONE"]
   );
+});
+
+test("peer and self P2P mentions send once to their chat without reply loops or ambient history", async (t) => {
+  const dir = makeTempDir(t);
+  const group = "7000000000000000002";
+  const selfChat = "7000000000000000003";
+  const reader = [];
+  const sent = [];
+  const engine = new UserChannelEngine({
+    config: normalizeConfig({
+      contextMessages: 8, ownerId: "legacy_alias",
+      agents: { coder: { botId: "cli_a1b2c3d4e5f60001" } },
+      rules: [
+        { name: "existing-group", agent: "coder", on: { mention: "me" }, scope: "any", chats: [group] },
+        { name: "private-at", agent: "coder", on: { dm_mention: "me" } },
+      ],
+    }),
+    credentialsPath: join(dir, "creds.json"),
+    ledger: new MessageLedger(join(dir, "ledger.json")),
+    client: {
+      async sendText(creds, chat, text, options) { sent.push({ user: creds.user_id, chat, text, options }); },
+      async react() {},
+      async unreact() {},
+    },
+    executor: async (_agent, prompt) => {
+      reader.push(prompt);
+      return "收到";
+    },
+  });
+  engine._credentials = { user_id: OWNER };
+  const inside = pushEntry({ id: MSG, target: OWNER, text: "私聊问题" });
+  await engine.onMessages(wire.decodePush(Buffer.concat([
+    pushEntry({ id: `${MSG}1`, text: "不要带入模型的旁白" }),
+    pushEntry({ id: `${MSG}2`, text: "@同事 手打不算", atMe: true }),
+    pushEntry({ id: `${MSG}3`, chatType: 2, target: OWNER, atMe: true }),
+    pushEntry({ id: `${MSG}5`, chatType: null, target: OWNER }),
+    inside,
+    inside,
+  ])));
+  await engine.waitIdle();
+  assert.deepEqual(reader, ["@同事 私聊问题"]);
+  assert.deepEqual(sent.map(({ user, chat, text }) => ({ user, chat, text })), [{ user: OWNER, chat: CHAT, text: "收到" }]);
+  assert.equal(sent[0].options.quoteFooter, "🤖 AI Reply");
+
+  const selfMention = pushEntry({ id: `${MSG}4`, chat: selfChat, sender: OWNER, target: OWNER, text: "自己的问题" });
+  await engine.onMessages(wire.decodePush(Buffer.concat([
+    pushEntry({ id: `${MSG}7`, chat: selfChat, sender: OWNER, text: "@同事 手打不算", atMe: true }),
+    selfMention,
+    selfMention,
+  ])));
+  await engine.waitIdle();
+  assert.deepEqual(reader, ["@同事 私聊问题", "@同事 自己的问题"]);
+  assert.deepEqual(sent[1], { ...sent[0], chat: selfChat });
+
+  await engine.onMessages(wire.decodePush(Buffer.concat([
+    pushEntry({
+      id: `${MSG}8`, chat: selfChat, sender: OWNER, target: OWNER,
+      text: `${sent[1].text}\n\n${sent[1].options.quoteFooter}`,
+    }),
+    pushEntry({ id: `${MSG}6`, chat: group, chatType: 2, atMe: true }),
+  ])));
+  await engine.waitIdle();
+  assert.equal(sent[2].chat, group, "preexisting group allowlist rule remains functional");
+  assert.equal(sent.length, 3, "the reply footer suppresses an echo even with a structured mention");
 });
 
 test("UserChannelEngine serializes concurrent matching messages within the same chat", async (t) => {

@@ -23,6 +23,7 @@ export default function UserChannelSettings({ api }) {
   // Inline dry-run tester state
   const [testText, setTestText] = useState("/coder 帮我总结上面讨论的结论");
   const [testChat, setTestChat] = useState("");
+  const [testChatType, setTestChatType] = useState("");
   const [testAtMe, setTestAtMe] = useState(false);
   const [testResult, setTestResult] = useState(null);
 
@@ -226,6 +227,7 @@ export default function UserChannelSettings({ api }) {
         body: JSON.stringify({
           text: testText,
           chat: testChat.trim(),
+          chatType: testChatType,
           atMe: testAtMe,
         }),
       });
@@ -406,6 +408,7 @@ export default function UserChannelSettings({ api }) {
     reason: state.credentials_status?.reason || null,
   };
   const runtime = liveStatus?.runtime || null;
+  const ruleWarnings = liveStatus?.warnings ?? state.warnings ?? [];
   const login = liveStatus?.login || { status: "idle" };
   const observedChats = Array.isArray(liveStatus?.observedChats) ? liveStatus.observedChats : [];
   const botIdSet = new Set(bots.map((b) => b.id));
@@ -630,6 +633,12 @@ export default function UserChannelSettings({ api }) {
           actionError
         )
       : null,
+
+    ruleWarnings.map(({ code, message }) => React.createElement(
+      "div",
+      { key: code, role: "status", style: { marginTop: "10px", padding: "8px 10px", borderRadius: "6px", background: "#fffbeb", color: "#92400e", fontSize: "13px" } },
+      message
+    )),
 
     // 3. Core Toggle & Settings
     React.createElement(
@@ -916,11 +925,17 @@ export default function UserChannelSettings({ api }) {
                 "select",
                 {
                   value: r.trigger_kind || "command",
-                  onChange: (e) => updateRule(idx, { trigger_kind: e.target.value }),
+                  onChange: (e) => {
+                    const kind = e.target.value;
+                    const scope = kind === "dm_mention" ? "any" : r.trigger_kind === "dm_mention" ? "self" : r.scope;
+                    const reply = kind === "dm_mention" ? "send" : r.reply;
+                    updateRule(idx, { trigger_kind: kind, scope, reply });
+                  },
                   style: inputStyle,
                 },
                 React.createElement("option", { value: "command" }, "command（指令前缀）"),
                 React.createElement("option", { value: "mention" }, "mention（@我）"),
+                React.createElement("option", { value: "dm_mention" }, "dm_mention（仅一对一私聊 @我）"),
                 React.createElement("option", { value: "keyword" }, "keyword（关键词）")
               )
             ),
@@ -930,8 +945,8 @@ export default function UserChannelSettings({ api }) {
               React.createElement("label", { style: labelStyle }, "触发值"),
               React.createElement("input", {
                 type: "text",
-                disabled: r.trigger_kind === "mention",
-                value: r.trigger_kind === "mention" ? "me" : r.trigger_value || "",
+                disabled: ["mention", "dm_mention"].includes(r.trigger_kind),
+                value: ["mention", "dm_mention"].includes(r.trigger_kind) ? "me" : r.trigger_value || "",
                 placeholder: "/coder",
                 onChange: (e) => updateRule(idx, { trigger_value: e.target.value }),
                 style: inputStyle,
@@ -953,6 +968,7 @@ export default function UserChannelSettings({ api }) {
               React.createElement(
                 "select",
                 {
+                  disabled: r.trigger_kind === "dm_mention",
                   value: r.scope || "self",
                   onChange: (e) => updateRule(idx, { scope: e.target.value }),
                   style: inputStyle,
@@ -968,6 +984,7 @@ export default function UserChannelSettings({ api }) {
               React.createElement(
                 "select",
                 {
+                  disabled: r.trigger_kind === "dm_mention",
                   value: r.reply || "send",
                   onChange: (e) => updateRule(idx, { reply: e.target.value }),
                   style: inputStyle,
@@ -979,7 +996,9 @@ export default function UserChannelSettings({ api }) {
             React.createElement(
               "div",
               null,
-              React.createElement("label", { style: labelStyle }, "群白名单（每行一个数字 ID）"),
+              React.createElement("label", { style: labelStyle }, r.trigger_kind === "dm_mention"
+                ? "私聊会话白名单（可选，留空不限）"
+                : "会话白名单（群或私聊的数字 ID）"),
               React.createElement("textarea", {
                 rows: 1,
                 spellCheck: false,
@@ -1000,7 +1019,12 @@ export default function UserChannelSettings({ api }) {
                 style: inputStyle,
               })
             )
-          )
+          ),
+          r.trigger_kind === "dm_mention" ? React.createElement(
+            "p",
+            { style: hint },
+            "一对一私聊中，自己或他人真实 @ 当前登录账号都可触发，包括自己给自己发消息。群聊、手打 @名字和未提及的私聊不触发此规则。白名单可留空；只把触发消息交给 Agent。"
+          ) : null
         )
       )
     ),
@@ -1010,11 +1034,11 @@ export default function UserChannelSettings({ api }) {
       ? React.createElement(
           "div",
           { style: panelStyle },
-          React.createElement("strong", { style: { fontSize: "14px" } }, "最近活跃会话（一键填入群白名单）"),
+          React.createElement("strong", { style: { fontSize: "14px" } }, "最近活跃会话（一键填入会话白名单）"),
           React.createElement(
             "p",
             { style: hint },
-            "仅记录会话数字 ID 与活跃次数，不落盘任何聊天正文。点击可一键加入第一条规则的群白名单。"
+            "只记录会话元数据，不落盘聊天正文。点击可一键加入第一条规则的会话白名单。"
           ),
           React.createElement(
             "div",
@@ -1036,7 +1060,7 @@ export default function UserChannelSettings({ api }) {
                     background: "#fafafa",
                   },
                 },
-                React.createElement("span", null, `${c.chatId} (${c.messageCount})`),
+                React.createElement("span", null, `${{ p2p: "私聊", group: "群聊", topic_group: "话题群" }[c.chatType] || "类型未知"} ${c.chatId} (${c.messageCount})`),
                 rules.length > 0
                   ? React.createElement(
                       "button",
@@ -1062,7 +1086,7 @@ export default function UserChannelSettings({ api }) {
           React.createElement("strong", { style: { fontSize: "14px" } }, "规则离线试跑（不发消息、不唤醒 Agent）"),
           React.createElement(
             "div",
-            { style: { display: "grid", gridTemplateColumns: "2fr 1fr auto auto", gap: "8px", marginTop: "8px", alignItems: "center" } },
+            { style: { display: "flex", flexWrap: "wrap", gap: "8px", marginTop: "8px", alignItems: "center" } },
             React.createElement("input", {
               type: "text",
               value: testText,
@@ -1073,10 +1097,23 @@ export default function UserChannelSettings({ api }) {
             React.createElement("input", {
               type: "text",
               value: testChat,
-              placeholder: "可选：群数字 ID",
+              placeholder: "可选：数字会话 ID",
               onChange: (e) => setTestChat(e.target.value),
               style: inputStyle,
             }),
+            React.createElement(
+              "select",
+              {
+                "aria-label": "模拟会话类型",
+                value: testChatType,
+                onChange: (e) => setTestChatType(e.target.value),
+                style: inputStyle,
+              },
+              React.createElement("option", { value: "" }, "会话类型未知"),
+              React.createElement("option", { value: "p2p" }, "模拟一对一私聊"),
+              React.createElement("option", { value: "group" }, "模拟群聊"),
+              React.createElement("option", { value: "topic_group" }, "模拟话题群")
+            ),
             React.createElement(
               "label",
               { style: { fontSize: "12px", whiteSpace: "nowrap" } },
@@ -1085,7 +1122,7 @@ export default function UserChannelSettings({ api }) {
                 checked: testAtMe,
                 onChange: (e) => setTestAtMe(e.target.checked),
               }),
-              " @我"
+              " 模拟真实 @我"
             ),
             React.createElement("button", { type: "button", onClick: runDryTest, style: btn }, "测试匹配")
           ),
@@ -1102,7 +1139,7 @@ export default function UserChannelSettings({ api }) {
                 },
                 testResult.matched
                   ? `命中规则 ${testResult.plan.rule} -> agent=${testResult.plan.agent} (reply=${testResult.plan.reply}) | prompt="${testResult.plan.prompt}"`
-                  : "未命中任何已保存规则（注意：修改规则后需先点「保存」）"
+                  : `未命中任何已保存规则。${testResult.warnings?.[0]?.message || "修改规则后需先点「保存」。"}`
               )
             : null
         )

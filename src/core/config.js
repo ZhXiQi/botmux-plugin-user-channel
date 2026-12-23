@@ -7,7 +7,7 @@
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { DEFAULT_SUFFIX, compileRules, RuleError } from "./rules.js";
+import { DEFAULT_SUFFIX, DM_MENTION, compileRules, RuleError } from "./rules.js";
 import { validateCredentialsObject } from "./client.js";
 
 export const APP_ID_RE = /^cli_[a-zA-Z0-9]{4,64}$/;
@@ -79,7 +79,7 @@ export function normalizeRuleEntry(raw) {
     name: String(src.name ?? "").trim().slice(0, 64),
     agent: String(src.agent ?? "").trim().slice(0, 64),
     on,
-    scope: String(src.scope || "self").trim(),
+    scope: String(src.scope || (Object.hasOwn(on, DM_MENTION) ? "any" : "self")).trim(),
     reply: String(src.reply || "send").trim(),
     chats: uniqueStrings(src.chats),
     senders: uniqueStrings(src.senders),
@@ -144,6 +144,17 @@ export function validateConfig(cfg) {
     }
   }
   return errors;
+}
+
+// Missing login identity only disables DM mentions; the session may still serve legacy rules.
+export function getRuleWarnings(cfg, loginOwnerId) {
+  if (String(loginOwnerId || "").trim() || !cfg.rules.some((r) => Object.hasOwn(r.on, DM_MENTION))) {
+    return [];
+  }
+  return [{
+    code: "dm_mention_missing_user_id",
+    message: "私聊 @我（dm_mention）缺少当前登录账号的 user_id，暂不触发。请扫码登录或导入包含 user_id 的有效凭据。",
+  }];
 }
 
 export function defaultCredentialsPath(pluginHome) {

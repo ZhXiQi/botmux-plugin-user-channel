@@ -98,3 +98,43 @@ test("matchMessage enforces command boundaries, scope, allowlists, mention, keyw
     null
   );
 });
+
+test("dm_mention accepts genuine human P2P mentions from either the peer or the owner", () => {
+  const rule = { name: "private", agent: "coder", on: { dm_mention: "me" } };
+  const rules = compileRules({ rules: [rule] });
+  const owner = "login_owner";
+  const peer = {
+    type: "TEXT", chatType: "p2p", chat: "new-private-chat", sender: "colleague",
+    senderType: "user", text: "@owner request", mentions: [{ id: owner }],
+  };
+  const match = (changes, useRules = rules, loginOwnerId = owner) =>
+    matchMessage({ ...peer, ...changes }, useRules, [owner, "legacy_alias"], undefined, { loginOwnerId });
+  assert.equal(rules[0].scope, "any");
+  assert.equal(rules[0].reply, "send");
+  assert.equal(match({}).rule, "private");
+  assert.equal(match({ chat: "another-unconfigured-private-chat", type: "POST" }).useChatContext, false);
+  assert.equal(match({ sender: owner, chat: "self-chat" })?.rule, "private");
+  assert.equal(match({ sender: owner })?.rule, "private");
+  assert.equal(match({ sender: "legacy_alias" })?.rule, "private");
+  for (const changes of [
+    { chatType: "group" }, { chatType: "topic_group" }, { chatType: undefined }, { chat: "" },
+    { sender: "" }, { senderType: "bot" }, { senderType: "unknown" },
+    { mentions: [] }, { mentions: [], atMe: true }, { mentions: [], legacyMentionIds: [owner] },
+    { sender: owner, mentions: [], atMe: true }, { sender: owner, chatType: "group" },
+    { mentions: [{ id: "all" }], atMe: true }, { mentions: [{ id: "legacy_alias" }], atMe: true },
+    { mentions: [{ id: "different_user" }] }, { deleted: true }, { type: "OTHER" },
+    { sender: owner, text: "@owner 自动回复\n\n> 🤖 AI Reply" },
+  ]) {
+    assert.equal(match(changes), null, JSON.stringify(changes));
+  }
+  assert.equal(match({}, rules, ""), null, "missing login identity fails closed");
+
+  const restricted = compileRules({ rules: [{ ...rule, chats: [peer.chat], senders: [peer.sender] }] });
+  assert.ok(match({}, restricted));
+  assert.equal(match({ sender: owner }, restricted), null);
+  assert.equal(match({ sender: "stranger" }, restricted), null);
+  assert.equal(match({ chat: "different-private-chat" }, restricted), null);
+  for (const invalid of [{ scope: "self" }, { reply: "edit" }, { on: { dm_mention: "other" } }]) {
+    assert.throws(() => compileRules({ rules: [{ ...rule, ...invalid }] }), RuleError);
+  }
+});

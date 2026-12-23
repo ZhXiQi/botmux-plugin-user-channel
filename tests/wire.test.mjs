@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as wire from "../src/core/wire.js";
+import { OWNER, CHAT, MSG, pushEntry } from "./fixtures/push.mjs";
 
 test("putMessagePayload and editMessagePayload encode valid protobuf packets with Markdown RichText", () => {
   const md = [
@@ -104,8 +105,41 @@ test("decodeFrame and decodePush extract message metadata, rich text elements, m
   assert.equal(msgs[0].chat, "7000000000000000001");
   assert.equal(msgs[0].root, "7000000000000000500");
   assert.equal(msgs[0].text, "/coder check logs");
-  assert.deepEqual(msgs[0].mentions, [{ id: "7000000000000000777" }]);
+  assert.deepEqual(msgs[0].mentions, []);
+  assert.deepEqual(msgs[0].legacyMentionIds, ["7000000000000000777"]);
   assert.equal(msgs[0].atMe, true);
+  assert.equal(msgs[0].chatType, "unknown");
+  assert.equal(msgs[0].senderType, "unknown");
+});
+
+test("decodePush identifies P2P groups and human senders without assuming missing enum fields", () => {
+  const inputs = [
+    { target: OWNER }, { chatType: 2, senderType: 2 }, { chatType: 3, senderType: null },
+    { chatType: null, senderType: 99 }, { chatType: 9, status: 2 },
+  ];
+  const msgs = wire.decodePush(Buffer.concat(inputs.map((input, i) => pushEntry({
+    id: `${MSG}${i}`,
+    ...input,
+  }))));
+  assert.deepEqual(msgs.map((m) => m.chatType), ["p2p", "group", "topic_group", "unknown", "unknown"]);
+  assert.deepEqual(msgs.map((m) => m.senderType), ["user", "bot", "unknown", "unknown", "user"]);
+  assert.deepEqual(msgs.map((m) => m.deleted), [false, false, false, false, true]);
+  assert.equal(msgs[0].chat, CHAT);
+  assert.deepEqual(msgs[0].mentions, [{ id: OWNER }]);
+  assert.equal(msgs[0].atMe, false);
+});
+
+test("decodePush resolves both rich mention indexes to targets, including POST with a title", () => {
+  const messages = wire.decodePush(Buffer.concat([
+    pushEntry({ target: OWNER, atMe: true, type: wire.MSG_TYPE_POST, refField: 12 }),
+    pushEntry({ id: `${MSG}1`, text: "@同事 普通文本", atMe: true }),
+    pushEntry({ id: `${MSG}2`, target: OWNER, indexMention: false }),
+  ]));
+  assert.equal(messages[0].text, "@同事 请帮我看一下");
+  assert.deepEqual(messages[0].mentions, [{ id: OWNER }]);
+  assert.deepEqual(messages[1].mentions, []);
+  assert.equal(messages[1].atMe, true);
+  assert.deepEqual(messages[2].mentions, []);
 });
 
 test("packetErrorHint and decodeMessageId decode gateway responses safely", () => {

@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { installCredentialsFile, writeConfigFile } from "../src/core/config.js";
 import { getSettings, saveSettings } from "../src/server/settings.js";
@@ -23,6 +25,82 @@ test("build output contains Botmux installable layout and manifest", () => {
   const pkg = JSON.parse(readFileSync(join(DIST_PKG, "package.json"), "utf8"));
   assert.equal(pkg.botmux.id, "user-channel");
   assert.equal(pkg.botmux.schemaVersion, 1);
+});
+
+test("installed service starts when launched through an aliased runtime path", { timeout: 5_000 }, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "user-channel-launch-"));
+  const link = join(dir, "alias");
+  symlinkSync(join(DIST_PKG, "dist"), link, "junction");
+  const child = spawn(process.execPath, [join(link, "service", "server.js")], {
+    cwd: dir,
+    env: { ...process.env, BOTMUX_PLUGIN_HOME: dir, PORT: "0" },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const exited = once(child, "exit");
+  t.after(async () => {
+    try {
+      child.kill("SIGKILL");
+      await exited;
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  let stderr = "";
+  child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+  const listening = new Promise((resolve) => {
+    let stdout = "";
+    child.stdout.setEncoding("utf8").on("data", (chunk) => {
+      stdout += chunk;
+      if (stdout.includes('"event":"listening"')) resolve("listening");
+    });
+  });
+  const result = await Promise.race([
+    listening,
+    exited.then(([code, signal]) => `exited (${code ?? signal}): ${stderr}`),
+  ]);
+  assert.equal(result, "listening");
+});
+
+test("built settings adapter works after a hot upgrade with the old rule module cached", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "user-channel-hot-upgrade-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const built = join(DIST_PKG, "dist");
+  const live = join(dir, "dist");
+  cpSync(built, live, { recursive: true });
+
+  // Mimic the old Dashboard: settings has a versioned URL, but its helper does not.
+  writeFileSync(join(live, "core/rules.js"), 'export const SCOPES = ["self", "any"];\n');
+  writeFileSync(join(live, "server/settings.js"),
+    'import { SCOPES } from "../core/rules.js";\nexport const getSettings = () => SCOPES;\n');
+  const entry = pathToFileURL(join(live, "server/settings.js")).href;
+  assert.deepEqual((await import(`${entry}?v=old`)).getSettings(), ["self", "any"]);
+  cpSync(built, live, { recursive: true });
+
+  const adapter = await import(`${entry}?v=new`);
+  let config = {
+    enabled: true,
+    agents: { coder: { botId: "cli_a1b2c3d4e5f60001" } },
+    rules: [{ name: "group-mention", agent: "coder", on: { mention: "me" }, chats: ["7000000000000000001"] }],
+  };
+  const api = {
+    settingsPath: join(dir, "settings.json"),
+    config: { get: () => config, replace: (value) => { config = value; } },
+  };
+  const settings = adapter.getSettings(api);
+  assert.equal(settings.rules[0].trigger_kind, "mention");
+  const saved = adapter.saveSettings(api, {
+    ...settings,
+    rules: [...settings.rules, { name: "private-mention", agent: "coder", trigger_kind: "dm_mention" }],
+  });
+  assert.deepEqual(saved.rejected ?? [], []);
+  assert.deepEqual(saved.rules.map((r) => r.trigger_kind), ["mention", "dm_mention"]);
+  assert.deepEqual(config.rules.map((r) => r.on), [{ mention: "me" }, { dm_mention: "me" }]);
+  assert.equal(saved.warnings[0].code, "dm_mention_missing_user_id");
+  assert.equal(saved.enabled, true, "the warning does not disable the existing group rule");
+
+  await installCredentialsFile(dir, { cookies: { session: "fixture" }, device_id: "dev", user_id: "owner" });
+  assert.deepEqual(adapter.getSettings(api).warnings, []);
 });
 
 test("Dashboard settings validates agents/rules, disables invalid enabled config, and never exposes secrets", () => {
@@ -53,6 +131,8 @@ test("Dashboard settings validates agents/rules, disables invalid enabled config
     rules: [
       { name: "r1", agent: "coder", trigger_kind: "command", trigger_value: "/coder", scope: "self", reply: "send" },
       { name: "r2", agent: "unknown", trigger_kind: "command", trigger_value: "/bad" },
+      { name: "private", agent: "coder", trigger_kind: "dm_mention" },
+      { name: "private-invalid", agent: "coder", trigger_kind: "dm_mention", reply: "edit" },
     ],
   });
 
@@ -60,9 +140,14 @@ test("Dashboard settings validates agents/rules, disables invalid enabled config
   assert.equal(saved.region, "lark");
   assert.equal(saved.context_messages, 50);
   assert.equal(saved.agents.length, 1);
-  assert.equal(saved.rules.length, 1);
+  assert.equal(saved.rules.length, 2);
+  assert.equal(saved.rules[1].trigger_kind, "dm_mention");
+  assert.equal(saved.rules[1].scope, "any");
+  assert.equal(saved.rules[1].reply, "send");
+  assert.deepEqual(state.rules[1].on, { dm_mention: "me" });
   assert.ok(saved.rejected.some((r) => r.includes("invalid bot_id")));
   assert.ok(saved.rejected.some((r) => r.includes("unknown agent")));
+  assert.ok(saved.rejected.some((r) => r.includes("private-invalid")));
 
   // Enabling with zero rules auto-disables
   const disabled = saveSettings(api, { enabled: true, agents: [], rules: [] });
@@ -137,17 +222,20 @@ test("HTTP host service enforces fail-closed Bearer auth, rejects cross-origin, 
     403
   );
 
-  await installCredentialsFile(dir, {
+  const credentials = {
     region: "feishu",
     cookies: { session: "secret_cookie_val" },
     device_id: "dev_9",
-    user_id: "u_9",
-  });
+  };
+  await installCredentialsFile(dir, credentials);
   await writeConfigFile(configPath, {
     enabled: true,
-    ownerId: "u_9",
+    ownerId: "legacy_alias",
     agents: { coder: { botId: "cli_a1b2c3d4e5f60001" } },
-    rules: [{ name: "r1", agent: "coder", on: { command: "/coder" }, scope: "self", reply: "send" }],
+    rules: [
+      { name: "r1", agent: "coder", on: { command: "/coder" }, scope: "self", reply: "send" },
+      { name: "dm-at", agent: "coder", on: { dm_mention: "me" } },
+    ],
   });
 
   const rel = await fetch(`${base}/reload`, { method: "POST", headers: auth }).then((r) => r.json());
@@ -160,6 +248,7 @@ test("HTTP host service enforces fail-closed Bearer auth, rejects cross-origin, 
   const st = JSON.parse(stText);
   assert.equal(st.credentials.valid, true);
   assert.equal(st.runtime.linkState, "up");
+  assert.equal(st.warnings[0].code, "dm_mention_missing_user_id");
 
   const tm = await fetch(`${base}/test-match`, {
     method: "POST",
@@ -170,11 +259,34 @@ test("HTTP host service enforces fail-closed Bearer auth, rejects cross-origin, 
   assert.equal(tm.matched, true);
   assert.equal(tm.plan.prompt, "inspect");
 
+  const dmTest = (data) => fetch(`${base}/test-match`, {
+    method: "POST",
+    headers: { ...auth, "content-type": "application/json" },
+    body: JSON.stringify({ text: "@我 看一下", ...data }),
+  }).then((r) => r.json());
+  const missing = await dmTest({ chatType: "p2p", atMe: true, owner: "legacy_alias" });
+  assert.equal(missing.matched, false);
+  assert.equal(missing.plan, null);
+  assert.deepEqual(missing.warnings, st.warnings);
+
+  await installCredentialsFile(dir, { ...credentials, user_id: "u_9" });
+  const recovered = await fetch(`${base}/reload`, { method: "POST", headers: auth }).then((r) => r.json());
+  assert.equal(recovered.state, "running");
+  const ready = await dmTest({ chatType: "p2p", atMe: true, sender: "u_9" });
+  assert.equal(ready.plan.rule, "dm-at");
+  assert.deepEqual(ready.warnings, []);
+  assert.deepEqual((await fetch(`${base}/status`, { headers: auth }).then((r) => r.json())).warnings, []);
+  assert.equal((await dmTest({ chatType: "p2p", mentions: [{ id: "legacy_alias" }] })).matched, false);
+  assert.equal((await dmTest({ chatType: "p2p", mentions: [{ id: "u_9" }] })).plan.rule, "dm-at");
+  assert.equal((await dmTest({ chatType: "p2p", atMe: false })).matched, false);
+  assert.equal((await dmTest({ chatType: "group", atMe: true })).matched, false);
+
   // Observed chats endpoint
-  srv.observedChats.record("7000000000000000042", { isOwner: true, ts: 1700000000000 });
+  srv.observedChats.record("7000000000000000042", { isOwner: true, ts: 1700000000000, chatType: "p2p" });
   const ch = await fetch(`${base}/chats`, { headers: auth }).then((r) => r.json());
   assert.equal(ch.ok, true);
   assert.equal(ch.chats[0].chatId, "7000000000000000042");
+  assert.equal(ch.chats[0].chatType, "p2p");
 
   // Logout removes private creds and transitions state
   const lo = await fetch(`${base}/logout`, { method: "POST", headers: auth }).then((r) => r.json());
