@@ -213,6 +213,33 @@ test("all 12 CLI commands run via host contract, including login, logout, chats,
   assert.match(await run("user-channel:agent-remove", ["coder"]), /已移除 Agent coder/);
 });
 
+test("CLI accepts a quoted alias for adding, updating, matching, and removing an Agent", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "user-channel-cli-alias-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const api = makeHostApi(home);
+  const run = (cmd, args) => dispatchHostCli(cliCommands, home, api, `user-channel:${cmd}`, args);
+  const alias = "zhxiqi's cli";
+  const botId = "cli_a1b2c3d4e5f60001";
+
+  assert.match(await run("agent-add", ["--name", "--bot", botId]), /无效或缺失 --name/);
+  assert.match(await run("agent-add", ["--name", "__proto__", "--bot", botId]), /无效或缺失 --name/);
+  assert.match(await run("agent-add", ["--name", alias, "--bot", alias]), /无效或缺失 --bot/);
+  assert.match(await run("agent-add", ["--name", ` ${alias} `, "--bot", botId]), /已新增 Agent/);
+  assert.match(await run("agent-add", [`--name=${alias}`, "--timeout", "300"]), /已更新 Agent/);
+  assert.equal(api.config.get().agents[alias].botId, botId);
+  assert.equal(api.config.get().agents[alias].timeoutSeconds, 300);
+
+  const rule = ["--name", "alias-test", "--agent", alias];
+  assert.match(await run("rule-add", [...rule, "--command", "/has space"]), /无效的 --command/);
+  assert.match(await run("rule-add", [...rule, "--command", "/coder"]), /已新增规则/);
+  const match = JSON.parse(await run("test-match", ["--text", "/coder verify"]));
+  assert.equal(match.plan.agent, alias);
+  assert.equal(match.plan.prompt, "verify");
+  assert.match(await run("agent-remove", [alias]), /已移除 Agent/);
+  assert.deepEqual(api.config.get().agents, {});
+  assert.deepEqual(api.config.get().rules, []);
+});
+
 test("changing a DM mention to a legacy trigger requires an explicit opt-in to scope any", async (t) => {
   const home = mkdtempSync(join(tmpdir(), "user-channel-rule-scope-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -278,4 +305,94 @@ test("CLI warns when a DM mention has no login user ID and does not synthesize a
   const ready = await testDm(["--sender", "login_owner"]);
   assert.equal(ready.plan.rule, "dm-at");
   assert.deepEqual(ready.warnings, []);
+});
+
+test("CLI creates and dry-runs a combined mention and keyword rule as a single trigger", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "user-channel-mention-keyword-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const api = makeHostApi(home);
+  const run = (cmd, args) => dispatchHostCli(cliCommands, home, api, cmd, args, { pluginHome: home });
+  api.config.replace({ agents: { coder: { botId: "cli_a1b2c3d4e5f60001" } } });
+  const args = ["--name", "at-follow-up", "--agent", "coder", "--mention-keyword"];
+  assert.match(await run("user-channel:rule-add", args), /非空关键词/);
+  assert.match(await run("user-channel:rule-add", [...args, " 待跟进 ", "--mention"]), /只能指定一种触发器/);
+  assert.equal(api.config.get().rules, undefined);
+  assert.match(await run("user-channel:rule-add", [...args, " 待跟进 "]), /已新增规则 at-follow-up[\s\S]*user_id/);
+  assert.deepEqual(api.config.get().rules[0].on, { mention_keyword: "待跟进" });
+  assert.equal(api.config.get().rules[0].scope, "self");
+
+  const trial = (text, ...flags) => run("user-channel:test-match",
+    ["--chat-type", "group", "--text", text, ...flags]).then(JSON.parse);
+  const missing = await trial("待跟进", "--at-me");
+  assert.equal(missing.matched, false);
+  assert.equal(missing.warnings[0].code, "mention_keyword_missing_user_id");
+  await installCredentialsFile(home, { cookies: { session: "fixture" }, device_id: "dev", user_id: "self" });
+  const matched = await trial("待跟进", "--at-me");
+  assert.equal(matched.plan.rule, "at-follow-up");
+  assert.deepEqual(matched.warnings, []);
+  assert.equal((await trial("待跟进")).matched, false);
+  assert.equal((await trial("普通消息", "--at-me")).matched, false);
+  assert.equal((await trial("待跟进", "--at-me", "--sender", "peer")).matched, false);
+  const edit = (...args) => run("user-channel:rule-add", ["--name", "at-follow-up", ...args]);
+  await edit("--scope", "any");
+  assert.equal((await trial("待跟进", "--at-me", "--sender", "peer")).plan.rule, "at-follow-up");
+
+  const flag = "--owner-skips-keyword";
+  const before = api.config.get();
+  assert.match(await edit(`${flag}=yes`), /只接受 true 或 false/);
+  assert.match(await edit("--dm-mention", flag), /仅适用于 mention_keyword/);
+  assert.strictEqual(api.config.get(), before);
+  assert.match(await edit(`${flag}=true`), /ownerSkipsKeyword=true/);
+  assert.deepEqual(api.config.get().rules[0].on, { mention_keyword: "待跟进" });
+  assert.equal((await trial("普通消息", "--at-me", "--sender-role", "login_owner")).plan.rule, "at-follow-up");
+  assert.equal((await trial("普通消息", "--at-me", "--sender-role", "peer")).matched, false);
+  assert.equal((await trial("普通消息", "--sender-role", "login_owner")).matched, false);
+  await edit("--description", "keep the option");
+  assert.equal(api.config.get().rules[0].ownerSkipsKeyword, true);
+  assert.match(await edit(`${flag}=false`), /ownerSkipsKeyword=false/);
+  assert.equal(Object.hasOwn(api.config.get().rules[0], "ownerSkipsKeyword"), false);
+  assert.equal((await trial("普通消息", "--at-me", "--sender-role", "login_owner")).matched, false);
+
+  assert.match(await edit(flag), /ownerSkipsKeyword=true/);
+  assert.match(await edit("--dm-mention"), /已更新规则/);
+  assert.equal(Object.hasOwn(api.config.get().rules[0], "ownerSkipsKeyword"), false);
+});
+
+test("CLI can add, update, preserve and explicitly clear the optional DM keyword", async (t) => {
+  const home = mkdtempSync(join(tmpdir(), "user-channel-dm-keyword-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const api = makeHostApi(home);
+  api.config.replace({ agents: { coder: { botId: "cli_a1b2c3d4e5f60001" } } });
+  await installCredentialsFile(home, { cookies: { session: "fixture" }, device_id: "dev", user_id: "self" });
+  const run = (cmd, args) => dispatchHostCli(cliCommands, home, api, cmd, args, { pluginHome: home });
+  const edit = (...args) => run("user-channel:rule-add", ["--name", "dm-opt", ...args]);
+  const rule = () => api.config.get().rules?.[0];
+  const trial = (text, chatType, ...flags) => run("user-channel:test-match",
+    ["--chat-type", chatType, "--text", text, ...flags]).then(JSON.parse);
+
+  assert.match(await edit("--agent", "coder", "--dm-mention", "--dm-keyword"), /需要填写关键词/);
+  assert.match(await edit("--agent", "coder", "--keyword", "OPS", "--dm-keyword", "OPS"), /仅适用于 dm_mention/);
+  assert.equal(rule(), undefined);
+  assert.match(await edit("--agent", "coder", "--dm-mention", "--dm-keyword", " OPS "), /已新增规则/);
+  assert.deepEqual(rule().on, { dm_mention: "me" });
+  assert.equal(rule().dmKeyword, "OPS");
+  assert.equal((await trial("OPS 请确认", "p2p", "--at-me")).plan.rule, "dm-opt");
+  assert.equal((await trial("请确认", "p2p", "--at-me")).matched, false);
+  assert.equal((await trial("OPS 请确认", "p2p")).matched, false);
+  assert.equal((await trial("OPS 请确认", "group", "--at-me")).matched, false);
+
+  assert.match(await edit("--description", "keep keyword"), /已更新规则/);
+  assert.equal(rule().dmKeyword, "OPS");
+  assert.match(await edit("--dm-keyword", " 待跟进 "), /已更新规则/);
+  assert.equal(rule().dmKeyword, "待跟进");
+  assert.equal((await trial("OPS 请确认", "p2p", "--at-me")).matched, false);
+  assert.equal((await trial("待跟进：请确认", "p2p", "--at-me")).plan.rule, "dm-opt");
+  assert.match(await edit("--dm-keyword="), /已更新规则/);
+  assert.equal(Object.hasOwn(rule(), "dmKeyword"), false);
+  assert.equal((await trial("请确认", "p2p", "--at-me")).plan.rule, "dm-opt");
+
+  await edit("--dm-keyword", "OPS");
+  assert.match(await edit("--mention"), /已更新规则/);
+  assert.deepEqual(rule().on, { mention: "me" });
+  assert.equal(Object.hasOwn(rule(), "dmKeyword"), false);
 });

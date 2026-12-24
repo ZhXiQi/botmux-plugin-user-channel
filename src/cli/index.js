@@ -17,6 +17,7 @@ import {
   getRuleWarnings,
   inspectCredentialsFile,
   installCredentialsFile,
+  normalizeAgentName,
   normalizeAgentSpec,
   normalizeConfig,
   normalizeRuleEntry,
@@ -28,7 +29,7 @@ import { MessageLedger } from "../core/ledger.js";
 import { readObservedChatsFile } from "../core/observed-chats.js";
 import { normalizeLoginRegion, QrLoginSession } from "../core/qr-login.js";
 import { renderQrSvg } from "../core/qr.js";
-import { COMMAND_RE, compileRules, DEFAULT_SUFFIX, DM_MENTION, matchTestMessage } from "../core/rules.js";
+import { COMMAND_RE, compileRules, DEFAULT_SUFFIX, DM_MENTION, MENTION_KEYWORD, matchTestMessage } from "../core/rules.js";
 
 const DEFAULT_SERVICE_PORT = 9364;
 
@@ -413,12 +414,12 @@ export default {
     async run(ctx, api) {
       const { flags } = parseFlags(getArgs(ctx));
       const hostApi = resolveApi(ctx, api);
-      const name = String(flags.name || "").trim();
+      const name = normalizeAgentName(flags.name);
       if (!AGENT_NAME_RE.test(name)) {
-        return "无效或缺失 --name（仅支持小写字母开头，含数字/_/-，最多 32 字符）";
+        return "无效或缺失 --name（请输入 1–64 个单行可见字符，带空格或单引号时可用双引号包裹；不能使用 __proto__）";
       }
       const current = getConfig(ctx, api);
-      const existing = current.agents[name];
+      const existing = Object.hasOwn(current.agents, name) ? current.agents[name] : undefined;
       const botId = String(flags.bot || existing?.botId || "").trim();
       if (!APP_ID_RE.test(botId)) {
         return `无效或缺失 --bot（需为 cli_...）：${botId || "(empty)"}`;
@@ -459,12 +460,12 @@ export default {
   "user-channel:agent-remove": {
     description: "移除目标 Agent：user-channel:agent-remove <name>",
     async run(ctx, api) {
-      const { positional } = parseFlags(getArgs(ctx));
       const hostApi = resolveApi(ctx, api);
-      const name = String(positional[0] || "").trim();
+      const [arg, afterSeparator] = getArgs(ctx);
+      const name = normalizeAgentName(arg === "--" && afterSeparator !== undefined ? afterSeparator : arg);
       if (!name) return "用法：user-channel:agent-remove <name>";
       const current = getConfig(ctx, api);
-      if (!Object.prototype.hasOwnProperty.call(current.agents, name)) {
+      if (!Object.hasOwn(current.agents, name)) {
         return `未找到 Agent：${name}`;
       }
       const nextAgents = { ...current.agents };
@@ -481,7 +482,7 @@ export default {
 
   "user-channel:rule-add": {
     description:
-      "新增或更新触发规则：user-channel:rule-add --name <id> --agent <agent> (--command /cmd | --mention | --dm-mention | --keyword <text>) [--scope self|any] [--reply send|edit] [--chats id1,id2] [--senders id1,id2] [--description <text>]",
+      "新增或更新触发规则：user-channel:rule-add --name <id> --agent <agent> (--command /cmd | --mention | --dm-mention [--dm-keyword <text>] | --keyword <text> | --mention-keyword <text> [--owner-skips-keyword=true|false]) [--scope self|any] [--reply send|edit] [--chats id1,id2] [--senders id1,id2] [--description <text>]",
     async run(ctx, api) {
       const { flags } = parseFlags(getArgs(ctx));
       const hostApi = resolveApi(ctx, api);
@@ -491,8 +492,8 @@ export default {
       }
       const current = getConfig(ctx, api);
       const existing = current.rules.find((r) => r.name === name);
-      const agent = String(flags.agent || existing?.agent || "").trim();
-      if (!agent || !Object.prototype.hasOwnProperty.call(current.agents, agent)) {
+      const agent = normalizeAgentName(flags.agent ?? existing?.agent);
+      if (!agent || !Object.hasOwn(current.agents, agent)) {
         return `未知或缺失 --agent（请先通过 user-channel:agent-add 注册）：${agent || "(empty)"}`;
       }
 
@@ -504,10 +505,15 @@ export default {
       if (flags.mention) triggers.push(["mention", "me"]);
       if (flags["dm-mention"] === true) triggers.push([DM_MENTION, "me"]);
       if (flags.keyword !== undefined && flags.keyword !== true) triggers.push(["keyword", String(flags.keyword).trim()]);
+      if (flags["mention-keyword"] !== undefined) {
+        const keyword = flags["mention-keyword"];
+        if (typeof keyword !== "string" || !keyword.trim()) return "--mention-keyword 需要填写非空关键词";
+        triggers.push([MENTION_KEYWORD, keyword.trim()]);
+      }
 
       let on = existing?.on || {};
       if (triggers.length > 1) {
-        return "只能指定一种触发器（--command / --mention / --dm-mention / --keyword）";
+        return "只能指定一种触发器（--command / --mention / --dm-mention / --keyword / --mention-keyword）";
       }
       if (triggers.length === 1) {
         const [kind, val] = triggers[0];
@@ -519,6 +525,23 @@ export default {
 
       const isDmMention = Object.hasOwn(on, DM_MENTION);
       const wasDmMention = existing && Object.hasOwn(existing.on, DM_MENTION);
+      const dmKeywordFlag = flags["dm-keyword"];
+      if (dmKeywordFlag !== undefined && !isDmMention) return "--dm-keyword 仅适用于 dm_mention 规则";
+      if (dmKeywordFlag === true) return "--dm-keyword 需要填写关键词（清空请用 --dm-keyword=）";
+      const dmKeyword = isDmMention
+        ? dmKeywordFlag ?? (wasDmMention ? existing.dmKeyword : undefined)
+        : undefined;
+      const isMentionKeyword = Object.hasOwn(on, MENTION_KEYWORD);
+      const ownerFlag = flags["owner-skips-keyword"];
+      let ownerSkipsKeyword = isMentionKeyword && Object.hasOwn(existing?.on ?? {}, MENTION_KEYWORD)
+        ? existing.ownerSkipsKeyword
+        : undefined;
+      if (ownerFlag !== undefined) {
+        if (!isMentionKeyword) return "--owner-skips-keyword 仅适用于 mention_keyword 规则";
+        if (ownerFlag === true || ownerFlag === "true") ownerSkipsKeyword = true;
+        else if (ownerFlag === "false") ownerSkipsKeyword = false;
+        else return "--owner-skips-keyword 只接受 true 或 false";
+      }
       // `any` is mandatory for a DM mention, not an opt-in for other triggers.
       const defaultScope = isDmMention ? "any" : (wasDmMention ? "self" : existing?.scope || "self");
       const scope = flags.scope ? String(flags.scope).trim() : defaultScope;
@@ -528,6 +551,8 @@ export default {
         name,
         agent,
         on,
+        dmKeyword,
+        ownerSkipsKeyword,
         scope,
         reply,
         chats: flags.chats !== undefined ? splitCsv(flags.chats) : (existing?.chats || []),
@@ -542,8 +567,11 @@ export default {
         return `规则校验失败：${errors.join("；")}`;
       }
       hostApi.config.replace(nextCfg);
-      const warning = isDmMention ? await ruleWarningText(nextCfg, resolvePluginHome(ctx, api)) : "";
-      return `已${existing ? "更新" : "新增"}规则 ${nextRule.name} -> agent=${nextRule.agent}（on=${JSON.stringify(nextRule.on)}, scope=${nextRule.scope}, reply=${nextRule.reply}）。${warning}`;
+      const warning = isDmMention || isMentionKeyword
+        ? await ruleWarningText(nextCfg, resolvePluginHome(ctx, api)) : "";
+      const keywordInfo = nextRule.dmKeyword ? `, dmKeyword=${JSON.stringify(nextRule.dmKeyword)}` : "";
+      const ownerInfo = isMentionKeyword ? `, ownerSkipsKeyword=${nextRule.ownerSkipsKeyword === true}` : "";
+      return `已${existing ? "更新" : "新增"}规则 ${nextRule.name} -> agent=${nextRule.agent}（on=${JSON.stringify(nextRule.on)}${keywordInfo}${ownerInfo}, scope=${nextRule.scope}, reply=${nextRule.reply}）。${warning}`;
     },
   },
 
@@ -604,9 +632,14 @@ export default {
 
   "user-channel:test-match": {
     description:
-      "离线测试规则命中结果（不联网、不唤醒 Agent）：user-channel:test-match --text <消息正文> [--sender <id>] [--chat <id>] [--chat-type p2p|group|topic_group] [--at-me]",
+      "离线测试规则命中结果（不联网、不唤醒 Agent）：user-channel:test-match --text <消息正文> [--sender <id> | --sender-role login_owner|peer] [--chat <id>] [--chat-type p2p|group|topic_group] [--at-me]",
     async run(ctx, api) {
       const { flags } = parseFlags(getArgs(ctx));
+      const senderRole = flags["sender-role"];
+      if (senderRole !== undefined && senderRole !== "login_owner" && senderRole !== "peer") {
+        return "--sender-role 仅支持 login_owner 或 peer";
+      }
+      if (senderRole !== undefined && flags.sender !== undefined) return "--sender 与 --sender-role 只能选一个";
       const cfg = getConfig(ctx, api);
       let rules;
       try {
@@ -622,6 +655,7 @@ export default {
         text: flags.text === true ? "" : flags.text,
         chat: flags.chat,
         sender: flags.sender,
+        senderRole,
         chatType: flags["chat-type"],
         atMe: flags["at-me"] === true,
       }, rules, cfg.ownerId, tails, { loginOwnerId: creds.userId });

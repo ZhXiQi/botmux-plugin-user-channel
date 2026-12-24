@@ -15,13 +15,14 @@ import {
   RULE_NAME_RE,
   defaultCredentialsPath,
   getRuleWarnings,
+  normalizeAgentName,
   normalizeAgentSpec,
   normalizeConfig,
   normalizeRuleEntry,
   resolveCredentialsPath,
   validateConfig,
 } from "../core/config.js";
-import { COMMAND_RE, DM_MENTION, SCOPES, REPLY_MODES, isMentionTrigger } from "../core/rules.js";
+import { COMMAND_RE, DM_MENTION, MENTION_KEYWORD, SCOPES, REPLY_MODES, isKeywordTrigger, isMentionTrigger } from "../core/rules.js";
 
 function readRaw(api) {
   return normalizeConfig(api.config.get() || {});
@@ -86,11 +87,15 @@ function serializeRules(rules) {
   return (rules || []).map((r) => {
     const entries = Object.entries(r.on || {});
     const [triggerKind = "command", triggerValue = ""] = entries[0] || [];
+    const { dmKeyword = "", ownerSkipsKeyword = false } = r;
     return {
       name: r.name,
       agent: r.agent,
       trigger_kind: triggerKind,
       trigger_value: isMentionTrigger(triggerKind) ? "me" : String(triggerValue || ""),
+      ...(triggerKind === DM_MENTION ? { dm_keyword: typeof dmKeyword === "string" ? dmKeyword : null } : {}),
+      ...(triggerKind === MENTION_KEYWORD
+        ? { owner_skips_keyword: typeof ownerSkipsKeyword === "boolean" ? ownerSkipsKeyword : null } : {}),
       scope: r.scope || (triggerKind === DM_MENTION ? "any" : "self"),
       reply: r.reply || "send",
       chats: (r.chats || []).join("\n"),
@@ -128,18 +133,24 @@ function parseIncomingAgents(rawAgents, currentAgents, rejected) {
     rejected.push("agents must be an array");
     return currentAgents;
   }
-  const out = {};
+  const out = Object.create(null);
+  const seenNames = new Set();
   for (let i = 0; i < rawAgents.length; i += 1) {
     const item = rawAgents[i];
     if (!item || typeof item !== "object") {
       rejected.push(`agent[${i}]: must be an object`);
       continue;
     }
-    const name = String(item.name ?? "").trim();
+    const name = normalizeAgentName(item.name);
     if (!AGENT_NAME_RE.test(name)) {
-      rejected.push(`agent[${i}]: invalid name "${name}"`);
-      continue;
+      rejected.push(`第 ${i + 1} 个 Agent 的别名无效：请输入 1–64 个单行可见字符，不能使用 "__proto__"。`);
+      return null;
     }
+    if (seenNames.has(name)) {
+      rejected.push(`Agent 别名重复：${JSON.stringify(name)}。`);
+      return null;
+    }
+    seenNames.add(name);
     const botId = String(item.bot_id ?? item.botId ?? "").trim();
     if (!APP_ID_RE.test(botId)) {
       rejected.push(`agent "${name}": invalid bot_id "${botId}"`);
@@ -184,12 +195,38 @@ function parseIncomingRules(rawRules, currentRules, validAgents, rejected) {
       rejected.push(`rule "${name}": duplicate name`);
       continue;
     }
-    const agent = String(item.agent ?? "").trim();
-    if (!Object.prototype.hasOwnProperty.call(validAgents, agent)) {
+    const agent = normalizeAgentName(item.agent);
+    if (!Object.hasOwn(validAgents, agent)) {
       rejected.push(`rule "${name}": unknown agent "${agent}"`);
       continue;
     }
     const kind = String(item.trigger_kind ?? "command").trim();
+    const rawDmKeyword = item.dm_keyword;
+    if (rawDmKeyword !== undefined && typeof rawDmKeyword !== "string") {
+      rejected.push(`rule "${name}": dm_keyword must be a string`);
+      return null;
+    }
+    if (kind !== DM_MENTION && rawDmKeyword?.trim()) {
+      rejected.push(`rule "${name}": dm_keyword is only valid for dm_mention`);
+      return null;
+    }
+    const rawOwnerSkipsKeyword = item.owner_skips_keyword;
+    if (rawOwnerSkipsKeyword !== undefined && typeof rawOwnerSkipsKeyword !== "boolean") {
+      rejected.push(`rule "${name}": owner_skips_keyword must be a boolean`);
+      return null;
+    }
+    if (rawOwnerSkipsKeyword && kind !== MENTION_KEYWORD) {
+      rejected.push(`rule "${name}": owner_skips_keyword is only valid for mention_keyword`);
+      return null;
+    }
+    // Older clients may omit these fields. Explicit blank/false clears them.
+    const current = currentRules.find((r) => r.name === name && Object.hasOwn(r.on, kind));
+    const dmKeyword = kind === DM_MENTION
+      ? rawDmKeyword ?? current?.dmKeyword
+      : undefined;
+    const ownerSkipsKeyword = kind === MENTION_KEYWORD
+      ? rawOwnerSkipsKeyword ?? current?.ownerSkipsKeyword
+      : undefined;
     const rawVal = String(item.trigger_value ?? "").trim();
     let on;
     if (kind === "command") {
@@ -198,12 +235,13 @@ function parseIncomingRules(rawRules, currentRules, validAgents, rejected) {
         continue;
       }
       on = { command: rawVal };
-    } else if (kind === "keyword") {
-      if (!rawVal) {
-        rejected.push(`rule "${name}": keyword cannot be empty`);
+    } else if (isKeywordTrigger(kind)) {
+      if (!rawVal || (kind === MENTION_KEYWORD && typeof item.trigger_value !== "string")) {
+        const error = kind === MENTION_KEYWORD ? "mention_keyword requires a non-empty keyword string" : "keyword cannot be empty";
+        rejected.push(`rule "${name}": ${error}`);
         continue;
       }
-      on = { keyword: rawVal };
+      on = { [kind]: rawVal };
     } else if (isMentionTrigger(kind)) {
       on = { [kind]: "me" };
     } else {
@@ -227,6 +265,8 @@ function parseIncomingRules(rawRules, currentRules, validAgents, rejected) {
         name,
         agent,
         on,
+        dmKeyword,
+        ownerSkipsKeyword,
         scope,
         reply,
         chats: parseLines(item.chats ?? ""),
@@ -250,7 +290,11 @@ export function saveSettings(api, value) {
   }
 
   const agents = parseIncomingAgents(input.agents, current.agents, rejected);
+  // Invalid/duplicate aliases must not replace a configured Agent or drop its rules.
+  if (agents === null) return { ...getSettings(api), saved: false, rejected };
   const rules = parseIncomingRules(input.rules, current.rules, agents, rejected);
+  // Do not partially apply a save that would drop a rule with invalid options.
+  if (rules === null) return { ...getSettings(api), saved: false, rejected };
 
   const next = normalizeConfig({
     ...current,

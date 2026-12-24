@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -91,11 +91,13 @@ test("runHeadlessAgent invokes botmux headless run + result with argv safety and
 
 test("runHeadlessAgent exits immediately on terminal not_found state without polling until timeout", async () => {
   let resultPolls = 0;
+  const failures = [];
   const output = await runHeadlessAgent(
     { botId: "cli_a1b2c3d4e5f60001", timeoutSeconds: 60 },
     "check",
     {
       pollIntervalMs: 10,
+      onFailure: (code) => failures.push(code),
       runner: async (_bin, argv) => {
         if (argv[1] === "run") {
           return {
@@ -121,6 +123,29 @@ test("runHeadlessAgent exits immediately on terminal not_found state without pol
   );
   assert.equal(output, "");
   assert.equal(resultPolls, 1);
+  assert.deepEqual(failures, ["agent_turn_not_found"]);
+});
+
+test("runHeadlessAgent reports distinct startup and wait failures without passing CLI output", async () => {
+  for (const [start, code] of [
+    [{ status: 1, stderr: "raw CLI details" }, "agent_start_failed"],
+    [{ status: 0, timedOut: true }, "agent_start_timeout"],
+    [{ status: 0, stdout: "invalid CLI result" }, "agent_accept_invalid"],
+    [{ status: 0, stdout: '{"ok":true,"created":{"headlessId":"h"},"trigger":{"triggerId":"t"}}' }, "agent_timeout"],
+  ]) {
+    const failures = [];
+    const output = await runHeadlessAgent(
+      { botId: "cli_a1b2c3d4e5f60001", timeoutSeconds: 30 },
+      "fixture",
+      {
+        pollIntervalMs: 30_000,
+        onFailure: (reason) => failures.push(reason),
+        runner: async (_bin, argv) => argv[1] === "run" ? start : { status: 0, stdout: '{"state":"running"}' },
+      }
+    );
+    assert.equal(output, "");
+    assert.deepEqual(failures, [code]);
+  }
 });
 
 test("FeishuUserClient sendText falls back to inlineOnly when gateway rejects block RichText", async () => {
@@ -202,7 +227,7 @@ test("UserChannelEngine observes context, deduplicates messages, runs emoji life
   // Feed ambient context + send command in thread + duplicate delivery
   await engine.onMessages([
     { id: "m0", type: wire.MSG_TYPE_TEXT, sender: "alice", chat: "c1", text: "build failed on main" },
-    { id: "m1", type: wire.MSG_TYPE_TEXT, sender: "owner_1", chat: "c1", root: "m0", text: "/coder why?" },
+    { id: "m1", type: wire.MSG_TYPE_TEXT, sender: "owner_1", chat: "c1", chatType: "topic_group", root: "m0", text: "/coder why?" },
     { id: "m1", type: wire.MSG_TYPE_TEXT, sender: "owner_1", chat: "c1", root: "m0", text: "/coder why?" },
   ]);
   await engine.waitIdle();
@@ -218,6 +243,15 @@ test("UserChannelEngine observes context, deduplicates messages, runs emoji life
   const sendEvt = events.find((e) => e.op === "send");
   assert.equal(sendEvt.opts.rootId, "m0");
   assert.equal(sendEvt.opts.quoteFooter, "🤖 AI Reply");
+  const firstActivity = engine.listRecentActivity();
+  assert.equal(firstActivity.length, 1, "ignores ambient context and duplicate delivery");
+  const { id, matchedAt, finishedAt, ...record } = firstActivity[0];
+  assert.ok(id && matchedAt > 0 && finishedAt >= matchedAt);
+  assert.deepEqual(record, {
+    rule: "r-send", agent: "coder", status: "replied", mode: "send",
+    chatId: "c1", chatType: "topic_group", rootId: "m0", messageId: "m1", messagePreview: "/coder why?",
+    replyMessageId: "sent_1", replyPreview: "**Done**",
+  });
 
   // Edit mode writes progress then edits in place with final answer
   events.length = 0;
@@ -229,6 +263,108 @@ test("UserChannelEngine observes context, deduplicates messages, runs emoji life
     events.map((e) => `${e.op}:${e.key || e.text}`),
     ["react:HAMMER", "react:OnIt", "edit:Working...", "edit:**Done**", "unreact:OnIt", "react:DONE"]
   );
+  const [edit, sent] = engine.listRecentActivity();
+  assert.equal(sent.id, id);
+  assert.equal(edit.mode, "edit");
+  assert.equal(edit.rule, "r-edit");
+  assert.equal(edit.replyMessageId, "m2");
+  assert.equal(edit.replyPreview, "**Done**", "progress text is not the final reply");
+});
+
+test("activity distinguishes Agent failures from send and edit failures without exposing raw errors", async (t) => {
+  const dir = makeTempDir(t);
+  const logs = [];
+  const session = "fixture-session-secret";
+  const rawError = `raw response detail ${session}`;
+  const httpFail = new FeishuUserClient({ fetchFn: async () => ({ ok: false, status: 400 }) });
+  const rejected = Buffer.concat([
+    wire.varintField(4, 987),
+    wire.bytesField(5, wire.stringField(2, rawError)),
+  ]);
+  const gatewayFail = new FeishuUserClient({
+    fetchFn: async () => ({ ok: true, arrayBuffer: async () => rejected }),
+  });
+  const engine = new UserChannelEngine({
+    config: normalizeConfig({
+      ownerId: "self",
+      contextMessages: 0,
+      quoteFooter: "",
+      rules: [
+        { name: "send", agent: "coder", on: { command: "/send" } },
+        { name: "edit", agent: "coder", on: { command: "/edit" }, reply: "edit" },
+      ],
+    }),
+    logFn: (event, fields) => logs.push({ event, ...fields }),
+    ledger: new MessageLedger(join(dir, "ledger.json")),
+    client: {
+      async react() {},
+      async unreact() {},
+      async sendText(...args) {
+        return args[1] === "bad-group" ? httpFail.sendText(...args) : "placeholder-id";
+      },
+      async editText(...args) { return gatewayFail.editText(...args); },
+    },
+    executor: async (_spec, prompt, { onFailure }) => {
+      if (prompt === "timeout") {
+        onFailure("agent_timeout");
+        return "";
+      }
+      if (prompt === "throws") throw new Error(rawError);
+      return "attempted reply body";
+    },
+  });
+  engine._credentials = { user_id: "self", cookies: { session }, device_id: "fixture-device" };
+  const message = (id, text, chat) => ({ id, type: "TEXT", sender: "self", chatType: "group", chat, text });
+  await engine.onMessages([
+    message("m1", `/send ${session}`, "bad-group"),
+    message("7000000000000000502", "/edit try", "good-group"),
+    message("m3", "/send timeout", "good-group"),
+    message("m4", "/send throws", "good-group"),
+  ]);
+  await engine.waitIdle();
+  const activity = engine.listRecentActivity();
+  assert.deepEqual(activity.map((r) => r.error), [
+    { stage: "agent", code: "agent_exception" },
+    { stage: "agent", code: "agent_timeout" },
+    { stage: "edit", code: "gateway_rejected", status: 987 },
+    { stage: "send", code: "gateway_http", status: 400 },
+  ]);
+  assert.ok(activity.every((r) => r.status === "failed"));
+  assert.equal(activity[1].replyPreview, "(No response from agent)");
+  assert.equal(activity[1].replyMessageId, "placeholder-id");
+  assert.equal(activity[2].replyPreview, undefined);
+  assert.equal(activity[3].replyPreview, undefined);
+  assert.equal(activity[3].messagePreview, "/send [已隐藏]");
+  assert.deepEqual(engine.stats, { messagesObserved: 4, matched: 4, replied: 0, failed: 4 });
+  assert.doesNotMatch(JSON.stringify({ activity, logs, error: engine.lastError }), /raw response detail|fixture-session-secret|attempted reply body/);
+  assert.doesNotMatch(readFileSync(join(dir, "ledger.json"), "utf8"), /timeout|attempted reply body|fixture-session-secret/);
+});
+
+test("activity retains at most 50 recent entries and bounds both previews", async () => {
+  const long = "超".repeat(1_400);
+  const engine = new UserChannelEngine({
+    config: normalizeConfig({
+      ownerId: "self",
+      contextMessages: 0,
+      rules: [{ name: "cmd", agent: "coder", on: { command: "/coder" } }],
+    }),
+    ledger: { async claim() { return true; } },
+    client: { async react() {}, async unreact() {}, async sendText() { return "reply"; } },
+    executor: async () => long,
+  });
+  await engine.onMessages(Array.from({ length: 51 }, (_, i) => ({
+    id: `m${i}`, type: "TEXT", text: `/coder ${long}`, sender: "self", chat: "c1",
+  })));
+  await engine.waitIdle();
+  const activity = engine.listRecentActivity();
+  assert.equal(engine.stats.replied, 51);
+  assert.equal(activity.length, 50);
+  assert.equal(activity[0].messageId, "m50");
+  assert.equal(activity.at(-1).messageId, "m1");
+  for (const key of ["messagePreview", "replyPreview"]) {
+    assert.equal(activity[0][key].length, 1_000);
+    assert.ok(activity[0][key].endsWith("…"));
+  }
 });
 
 test("peer and self P2P mentions send once to their chat without reply loops or ambient history", async (t) => {
@@ -295,6 +431,96 @@ test("peer and self P2P mentions send once to their chat without reply loops or 
   assert.equal(sent.length, 3, "the reply footer suppresses an echo even with a structured mention");
 });
 
+test("only the opted-in login owner can skip the keyword in a decoded push, without adding chat history", async (t) => {
+  const dir = makeTempDir(t);
+  const prompts = [];
+  const replies = [];
+  const ownerAlias = "7000000000000000999";
+  const engine = new UserChannelEngine({
+    config: normalizeConfig({
+      contextMessages: 8,
+      ownerId: ownerAlias,
+      agents: { coder: { botId: "cli_a1b2c3d4e5f60001" } },
+      rules: [{
+        name: "follow-up", agent: "coder", scope: "any", on: { mention_keyword: "待跟进" },
+        ownerSkipsKeyword: true, chats: [CHAT],
+      }],
+    }),
+    credentialsPath: join(dir, "creds.json"),
+    ledger: new MessageLedger(join(dir, "ledger.json")),
+    client: {
+      async react() {},
+      async unreact() {},
+      async sendText(_creds, chat, text) { replies.push({ chat, text }); },
+    },
+    executor: async (_agent, prompt) => { prompts.push(prompt); return "收到"; },
+  });
+  engine._credentials = { user_id: OWNER };
+  const topicEntry = (id, fields) => pushEntry({ id: `${MSG}${id}`, chatType: 3, ...fields });
+  await engine.onMessages(wire.decodePush(Buffer.concat([
+    topicEntry(1, { text: "@同事 待跟进", atMe: true }),
+    topicEntry(2, { target: OWNER, mentionText: "@待跟进 ", text: "没有关键词" }),
+    topicEntry(3, { target: ownerAlias, text: "待跟进", atMe: true }),
+    topicEntry(4, { sender: OWNER, target: OWNER, text: "不在白名单", chat: "7000000000000000002" }),
+    topicEntry(5, { sender: ownerAlias, target: OWNER, text: "别名账号不豁免" }),
+    topicEntry(6, { sender: OWNER, text: "@同事 手打不算", atMe: true }),
+  ])));
+  await engine.waitIdle();
+  assert.deepEqual(prompts, []);
+  assert.deepEqual(replies, []);
+
+  const accepted = topicEntry(7, { type: wire.MSG_TYPE_POST, target: OWNER, text: "请把工单标为待跟进" });
+  const selfMention = topicEntry(8, { sender: OWNER, target: OWNER, text: "本人请确认" });
+  await engine.onMessages(wire.decodePush(Buffer.concat([accepted, accepted, selfMention, selfMention])));
+  await engine.waitIdle();
+  assert.deepEqual(prompts, ["@同事 请把工单标为待跟进", "@同事 本人请确认"], "do not include the earlier messages");
+  assert.deepEqual(replies, [{ chat: CHAT, text: "收到" }, { chat: CHAT, text: "收到" }]);
+});
+
+test("a DM keyword gates replies on the same decoded P2P message, not on earlier messages or @ labels", async (t) => {
+  const dir = makeTempDir(t);
+  const prompts = [];
+  const replies = [];
+  const engine = new UserChannelEngine({
+    config: normalizeConfig({
+      contextMessages: 8,
+      agents: { coder: { botId: "cli_a1b2c3d4e5f60001" } },
+      rules: [{ name: "private", agent: "coder", on: { dm_mention: "me" }, dmKeyword: " 待跟进 " }],
+    }),
+    credentialsPath: join(dir, "creds.json"),
+    ledger: new MessageLedger(join(dir, "ledger.json")),
+    client: {
+      async react() {},
+      async unreact() {},
+      async sendText(_creds, chat, text) { replies.push({ chat, text }); },
+    },
+    executor: async (_agent, prompt) => { prompts.push(prompt); return "收到"; },
+  });
+  engine._credentials = { user_id: OWNER };
+  const entry = (id, fields) => pushEntry({ id: `${MSG}${id}`, ...fields });
+  const deliver = async (...entries) => {
+    await engine.onMessages(wire.decodePush(Buffer.concat(entries)));
+    await engine.waitIdle();
+  };
+  await deliver(
+    entry(1, { text: "待跟进" }),
+    entry(2, { target: OWNER, mentionText: "@待跟进 ", text: "请看一下" }),
+    entry(3, { text: "@同事 待跟进", atMe: true }),
+    entry(4, { target: OWNER, text: "待跟进", chatType: 2 }),
+    entry(5, { target: OWNER, text: "待跟进", chatType: 3 }),
+  );
+  assert.deepEqual(prompts, []);
+  assert.deepEqual(replies, []);
+
+  const hit = entry(6, { target: OWNER, text: "待跟进：请确认" });
+  const selfChat = "7000000000000000002";
+  await deliver(hit, hit, entry(7, {
+    sender: OWNER, chat: selfChat, type: wire.MSG_TYPE_POST, target: OWNER, text: "这条待跟进",
+  }));
+  assert.deepEqual(prompts, ["@同事 待跟进：请确认", "@同事 这条待跟进"]);
+  assert.deepEqual(replies, [{ chat: CHAT, text: "收到" }, { chat: selfChat, text: "收到" }]);
+});
+
 test("UserChannelEngine serializes concurrent matching messages within the same chat", async (t) => {
   const dir = makeTempDir(t);
   const cfg = normalizeConfig({
@@ -306,6 +532,9 @@ test("UserChannelEngine serializes concurrent matching messages within the same 
   });
 
   const timeline = [];
+  let releaseFirst;
+  const firstPending = new Promise((resolve) => { releaseFirst = resolve; });
+  t.after(releaseFirst);
   const noopClient = {
     async react() {},
     async unreact() {},
@@ -325,7 +554,7 @@ test("UserChannelEngine serializes concurrent matching messages within the same 
     client: noopClient,
     executor: async (_spec, prompt) => {
       timeline.push(`start:${prompt}`);
-      await new Promise((r) => setTimeout(r, prompt === "first" ? 30 : 5));
+      if (prompt === "first") await firstPending;
       timeline.push(`end:${prompt}`);
       return `reply-${prompt}`;
     },
@@ -336,7 +565,11 @@ test("UserChannelEngine serializes concurrent matching messages within the same 
     { id: "seq1", type: wire.MSG_TYPE_TEXT, sender: "owner_1", chat: "same-chat", text: "/coder first" },
     { id: "seq2", type: wire.MSG_TYPE_TEXT, sender: "owner_1", chat: "same-chat", text: "/coder second" },
   ]);
+  const pending = engine.listRecentActivity();
+  assert.deepEqual(pending.map((row) => [row.messageId, row.status]), [["seq2", "queued"], ["seq1", "running"]]);
+  releaseFirst();
   await engine.waitIdle();
+  assert.deepEqual(engine.listRecentActivity().map((row) => [row.id, row.status]), pending.map((row) => [row.id, "replied"]));
 
   assert.deepEqual(timeline, [
     "start:first",

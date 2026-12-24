@@ -36,9 +36,11 @@ const ACCESS_SALT = "f8a69f1719916z";
 export const DEFAULT_FRONTIER_APP_KEY = "5f45da0e6c7a17dcba80494ef0ab9b21";
 
 export class FeishuUserError extends Error {
-  constructor(message) {
+  constructor(message, { httpStatus, gatewayStatus } = {}) {
     super(message);
     this.name = "FeishuUserError";
+    this.httpStatus = httpStatus;
+    this.gatewayStatus = gatewayStatus;
   }
 }
 
@@ -157,7 +159,7 @@ function responseStatus(raw) {
 function assertGatewayOk(raw, action) {
   const status = responseStatus(raw);
   if (status !== 0) {
-    throw new FeishuUserError(`${action}_rejected:${wire.packetErrorHint(raw)}`);
+    throw new FeishuUserError(`${action}_rejected:${wire.packetErrorHint(raw)}`, { gatewayStatus: status });
   }
 }
 
@@ -168,13 +170,13 @@ export class FeishuUserClient {
     this.timeoutMs = timeoutMs;
   }
 
-  async post(creds, payload) {
+  async post(creds, payload, { commandVersion = "5.7.0", timeoutMs = this.timeoutMs } = {}) {
     const region = regionConfig(creds, "feishu", this.regionOverrides);
     const cmd = wire.decodePacket(payload).cmd;
     const resp = await this.fetchFn(`${region.api}/im/gateway/`, {
       method: "POST",
       redirect: "error",
-      signal: AbortSignal.timeout(this.timeoutMs),
+      signal: AbortSignal.timeout(timeoutMs),
       headers: {
         "content-type": "application/x-protobuf",
         accept: "*/*",
@@ -183,7 +185,7 @@ export class FeishuUserClient {
         "user-agent": USER_AGENT,
         "x-appid": String(creds?.web_app_id || region.webAppId),
         "x-command": String(cmd),
-        "x-command-version": "5.7.0",
+        "x-command-version": commandVersion,
         "x-lgw-os-type": "1",
         "x-lgw-terminal-type": "2",
         "x-source": "web",
@@ -194,9 +196,23 @@ export class FeishuUserClient {
       body: payload,
     });
     if (!resp.ok) {
-      throw new FeishuUserError(`gateway_http_${resp.status}`);
+      throw new FeishuUserError(`gateway_http_${resp.status}`, { httpStatus: resp.status });
     }
     return Buffer.from(await resp.arrayBuffer());
+  }
+
+  async getGroupName(creds, chatId) {
+    if (typeof chatId !== "string" || !/^[1-9]\d{0,19}$/.test(chatId)) return "";
+    const response = await this.post(creds, wire.getGroupInfoPayload(chatId, newCid()), {
+      commandVersion: "2.7.0",
+      timeoutMs: Math.min(this.timeoutMs, 4_000),
+    });
+    if (!response.length) return "";
+    const packet = wire.decodePacket(response);
+    if (packet.status !== 0) {
+      throw new FeishuUserError("group_info_rejected", { gatewayStatus: packet.status });
+    }
+    return wire.decodeGroupName(packet.payload, chatId);
   }
 
   async sendText(

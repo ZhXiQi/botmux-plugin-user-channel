@@ -4,7 +4,8 @@
  * Exposes loopback-only HTTP endpoints on `127.0.0.1:9364` (overridable via `PORT`):
  *   GET  /health               -> minimal liveness & state (no secrets)
  *   GET  /status               -> redacted config, credentials, QR login, link state, observed chats (Bearer auth)
- *   GET  /chats                -> recently observed numeric chat IDs for allowlist setup (Bearer auth)
+ *   GET  /activity             -> bounded in-memory match and reply previews (Bearer auth)
+ *   GET  /chats                -> observed chat IDs and cached group names (Bearer auth)
  *   POST /reload               -> hot-reload `config.json` and reconcile listener (Bearer auth)
  *   POST /test-match           -> dry-run trigger rule matcher without hitting network (Bearer auth)
  *   POST /login/start          -> start Feishu / Lark QR login session (Bearer auth)
@@ -59,7 +60,7 @@ function log(event, fields = {}) {
 }
 
 function sendJson(res, code, body) {
-  res.writeHead(code, { "content-type": "application/json; charset=utf-8" });
+  res.writeHead(code, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
   res.end(JSON.stringify(body));
 }
 
@@ -128,6 +129,11 @@ export function createUserChannelServer({
   let watchDebounce = null;
   let stopped = false;
   let reconcileInFlight = Promise.resolve();
+
+  function listObservedChats(limit, refreshNames = false) {
+    const chats = observedChats.list(limit);
+    return engine?.withObservedGroupNames?.(chats, refreshNames) ?? chats;
+  }
 
   const onLoginConfirmed = async (account) => {
     try {
@@ -312,7 +318,7 @@ export function createUserChannelServer({
         },
         warnings: getRuleWarnings(cfg, credsInfo.userId),
         login: loginManager.getState(),
-        observedChats: observedChats.list(30),
+        observedChats: listObservedChats(30, true),
         config: {
           enabled: cfg.enabled,
           region: cfg.region,
@@ -333,10 +339,14 @@ export function createUserChannelServer({
       });
     }
 
+    if (req.method === "GET" && url.pathname === "/activity") {
+      return sendJson(res, 200, { ok: true, records: engine?.listRecentActivity?.() || [] });
+    }
+
     if (req.method === "GET" && url.pathname === "/chats") {
       await observedChats.load();
       const limit = Math.max(1, Math.min(100, Number(url.searchParams.get("limit") || 50) || 50));
-      return sendJson(res, 200, { ok: true, chats: observedChats.list(limit) });
+      return sendJson(res, 200, { ok: true, chats: listObservedChats(limit) });
     }
 
     if (req.method === "POST" && url.pathname === "/login/start") {

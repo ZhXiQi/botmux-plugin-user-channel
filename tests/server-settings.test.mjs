@@ -7,7 +7,8 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
-import { installCredentialsFile, writeConfigFile } from "../src/core/config.js";
+import { installCredentialsFile, normalizeConfig, readConfigFile, validateConfig, writeConfigFile } from "../src/core/config.js";
+import { UserChannelEngine } from "../src/core/channel.js";
 import { getSettings, saveSettings } from "../src/server/settings.js";
 import { createUserChannelServer } from "../src/service/server.js";
 
@@ -91,12 +92,28 @@ test("built settings adapter works after a hot upgrade with the old rule module 
   assert.equal(settings.rules[0].trigger_kind, "mention");
   const saved = adapter.saveSettings(api, {
     ...settings,
-    rules: [...settings.rules, { name: "private-mention", agent: "coder", trigger_kind: "dm_mention" }],
+    rules: [
+      ...settings.rules,
+      { name: "private-mention", agent: "coder", trigger_kind: "dm_mention", dm_keyword: " 私聊限定 " },
+      { name: "follow-up", agent: "coder", trigger_kind: "mention_keyword", trigger_value: " 待跟进 ", owner_skips_keyword: true },
+      { name: "invalid-follow-up", agent: "coder", trigger_kind: "mention_keyword", trigger_value: " " },
+    ],
   });
-  assert.deepEqual(saved.rejected ?? [], []);
-  assert.deepEqual(saved.rules.map((r) => r.trigger_kind), ["mention", "dm_mention"]);
-  assert.deepEqual(config.rules.map((r) => r.on), [{ mention: "me" }, { dm_mention: "me" }]);
-  assert.equal(saved.warnings[0].code, "dm_mention_missing_user_id");
+  assert.equal(saved.rejected.length, 1);
+  assert.match(saved.rejected[0], /invalid-follow-up.*non-empty keyword/);
+  assert.deepEqual(saved.rules.map((r) => r.trigger_kind), ["mention", "dm_mention", "mention_keyword"]);
+  assert.deepEqual(config.rules.map((r) => r.on), [
+    { mention: "me" }, { dm_mention: "me" }, { mention_keyword: "待跟进" },
+  ]);
+  assert.equal(config.rules[1].dmKeyword, "私聊限定");
+  assert.equal(saved.rules[1].dm_keyword, "私聊限定");
+  assert.equal(saved.rules[2].trigger_value, "待跟进");
+  assert.equal(saved.rules[2].owner_skips_keyword, true);
+  assert.equal(config.rules[2].ownerSkipsKeyword, true);
+  assert.equal(saved.rules[2].scope, "self");
+  assert.deepEqual(saved.warnings.map((w) => w.code), [
+    "dm_mention_missing_user_id", "mention_keyword_missing_user_id",
+  ]);
   assert.equal(saved.enabled, true, "the warning does not disable the existing group rule");
 
   await installCredentialsFile(dir, { cookies: { session: "fixture" }, device_id: "dev", user_id: "owner" });
@@ -155,6 +172,166 @@ test("Dashboard settings validates agents/rules, disables invalid enabled config
   assert.ok(disabled.rejected.length > 0);
 });
 
+test("Agent aliases round-trip through settings and config without truncation or accidental overwrite", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "user-channel-alias-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let config = {};
+  const api = {
+    settingsPath: join(dir, "settings.json"),
+    config: { get: () => config, replace: (next) => { config = next; } },
+  };
+  const bot_id = "cli_a1b2c3d4e5f60001";
+  const aliases = ["zhxiqi's cli", '研发 "助手"（珠海）', "💡".repeat(64), "constructor"];
+  const saved = saveSettings(api, {
+    enabled: true,
+    agents: aliases.map((name) => ({ name: ` ${name} `, bot_id })),
+    rules: aliases.map((agent, i) => ({
+      name: `r${i}`, agent: ` ${agent} `, trigger_kind: "command", trigger_value: `/r${i}`,
+    })),
+  });
+  assert.equal(saved.rejected, undefined);
+  assert.equal(saved.enabled, true);
+  assert.deepEqual(saved.agents.map((a) => a.name), aliases);
+  assert.deepEqual(saved.rules.map((r) => r.agent), aliases);
+  assert.deepEqual(validateConfig(config), []);
+  const configPath = join(dir, "config.json");
+  await writeConfigFile(configPath, config);
+  assert.deepEqual(await readConfigFile(configPath), config);
+  assert.deepEqual(getSettings(api), saved);
+
+  const original = config;
+  for (const name of [undefined, 123, "  ", "bad\nalias", "bad\u0000alias", "💡".repeat(65), "__proto__"]) {
+    const denied = saveSettings(api, { ...saved, agents: [...saved.agents, { name, bot_id }] });
+    assert.equal(denied.saved, false);
+    assert.match(denied.rejected[0], /别名无效/);
+    assert.strictEqual(config, original);
+  }
+  const duplicate = saveSettings(api, {
+    ...saved,
+    agents: [...saved.agents, { name: " zhxiqi's cli ", bot_id: "cli_a1b2c3d4e5f60002" }],
+  });
+  assert.equal(duplicate.saved, false);
+  assert.match(duplicate.rejected[0], /别名重复/);
+  assert.strictEqual(config, original);
+
+  const collidingKeys = normalizeConfig({
+    ...config,
+    agents: { ...config.agents, " zhxiqi's cli ": { botId: "cli_a1b2c3d4e5f60002" } },
+  });
+  assert.match(validateConfig(collidingKeys).join("; "), /alias must be a unique/);
+  assert.equal(collidingKeys.agents["zhxiqi's cli"].botId, bot_id, "normalization does not silently change the routed Bot");
+});
+
+test("Dashboard settings round-trip an optional DM keyword and reject invalid edits without widening the rule", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "user-channel-dm-settings-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let config = {
+    enabled: true,
+    agents: { coder: { botId: "cli_a1b2c3d4e5f60001" } },
+    rules: [{
+      name: "private", agent: "coder", on: { dm_mention: "me" }, chats: ["c1"], senders: ["peer"],
+    }],
+  };
+  const api = {
+    settingsPath: join(dir, "settings.json"),
+    config: { get: () => config, replace: (next) => { config = next; } },
+  };
+  const edit = (patch) => {
+    const settings = getSettings(api);
+    return saveSettings(api, { ...settings, rules: [{ ...settings.rules[0], ...patch }] });
+  };
+  assert.equal(getSettings(api).rules[0].dm_keyword, "");
+  assert.equal(Object.hasOwn(config.rules[0], "dmKeyword"), false);
+  for (const text of [" OPS ", "\t待跟进", " \t"]) {
+    const saved = edit({ dm_keyword: text });
+    assert.equal(saved.rejected, undefined);
+    assert.equal(saved.enabled, true);
+    assert.equal(saved.rules[0].dm_keyword, text.trim());
+    assert.equal(saved.rules[0].trigger_value, "me");
+    assert.deepEqual(config.rules[0].on, { dm_mention: "me" });
+    assert.equal(config.rules[0].dmKeyword, text.trim() || undefined);
+    assert.deepEqual(config.rules[0].chats, ["c1"]);
+    assert.deepEqual(config.rules[0].senders, ["peer"]);
+    assert.deepEqual(getSettings(api), saved);
+  }
+  assert.equal(Object.hasOwn(config.rules[0], "dmKeyword"), false, "clear removes the config field");
+
+  edit({ dm_keyword: "OPS" });
+  const settings = getSettings(api);
+  const { dm_keyword, ...legacyRule } = settings.rules[0];
+  const preserved = saveSettings(api, { ...settings, rules: [{ ...legacyRule, description: "edited by old UI" }] });
+  assert.equal(preserved.rules[0].dm_keyword, dm_keyword);
+  assert.equal(preserved.rules[0].description, "edited by old UI");
+  for (const invalid of [null, false, 123, [], {}]) {
+    const before = config;
+    const next = edit({ dm_keyword: invalid });
+    assert.equal(next.saved, false);
+    assert.match(next.rejected[0], /dm_keyword must be a string/);
+    assert.strictEqual(config, before);
+    assert.equal(next.rules[0].dm_keyword, "OPS");
+  }
+  const incompatible = edit({ trigger_kind: "mention_keyword", trigger_value: "待跟进" });
+  assert.equal(incompatible.saved, false);
+  assert.match(incompatible.rejected[0], /only valid for dm_mention/);
+  assert.equal(config.rules[0].dmKeyword, "OPS");
+  const switched = edit({ trigger_kind: "mention_keyword", trigger_value: "待跟进", dm_keyword: undefined });
+  assert.deepEqual(config.rules[0].on, { mention_keyword: "待跟进" });
+  assert.equal(Object.hasOwn(switched.rules[0], "dm_keyword"), false);
+  assert.equal(Object.hasOwn(config.rules[0], "dmKeyword"), false);
+});
+
+test("Dashboard settings keep the owner keyword exception off by default and round-trip explicit changes", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "user-channel-owner-keyword-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  let config = {
+    enabled: true,
+    agents: { coder: { botId: "cli_a1b2c3d4e5f60001" } },
+    rules: [{
+      name: "follow-up", agent: "coder", on: { mention_keyword: "OPS" },
+      scope: "any", chats: ["c1"], senders: ["peer", "owner"],
+    }],
+  };
+  const api = {
+    settingsPath: join(dir, "settings.json"),
+    config: { get: () => config, replace: (next) => { config = next; } },
+  };
+  const edit = (patch) => {
+    const settings = getSettings(api);
+    return saveSettings(api, { ...settings, rules: [{ ...settings.rules[0], ...patch }] });
+  };
+  assert.equal(getSettings(api).rules[0].owner_skips_keyword, false);
+  const enabled = edit({ owner_skips_keyword: true });
+  assert.equal(enabled.rejected, undefined);
+  assert.equal(enabled.rules[0].owner_skips_keyword, true);
+  assert.equal(config.rules[0].ownerSkipsKeyword, true);
+  assert.deepEqual(config.rules[0].on, { mention_keyword: "OPS" });
+  assert.deepEqual(config.rules[0].chats, ["c1"]);
+  assert.deepEqual(config.rules[0].senders, ["peer", "owner"]);
+  assert.deepEqual(getSettings(api), enabled);
+
+  assert.equal(edit({ owner_skips_keyword: undefined, description: "older client" }).rules[0].owner_skips_keyword, true);
+  const before = config;
+  for (const value of ["false", "true", 1, null, {}]) {
+    const rejected = edit({ owner_skips_keyword: value });
+    assert.equal(rejected.saved, false);
+    assert.match(rejected.rejected[0], /owner_skips_keyword must be a boolean/);
+    assert.strictEqual(config, before);
+  }
+  const wrongKind = edit({ trigger_kind: "mention" });
+  assert.equal(wrongKind.saved, false);
+  assert.match(wrongKind.rejected[0], /only valid for mention_keyword/);
+  assert.strictEqual(config, before);
+
+  const disabled = edit({ owner_skips_keyword: false });
+  assert.equal(disabled.rules[0].owner_skips_keyword, false);
+  assert.equal(Object.hasOwn(config.rules[0], "ownerSkipsKeyword"), false);
+  edit({ owner_skips_keyword: true });
+  const switched = edit({ trigger_kind: "mention", owner_skips_keyword: undefined });
+  assert.deepEqual(config.rules[0].on, { mention: "me" });
+  assert.equal(Object.hasOwn(config.rules[0], "ownerSkipsKeyword"), false);
+  assert.equal(Object.hasOwn(switched.rules[0], "owner_skips_keyword"), false);
+});
+
 test("HTTP host service enforces fail-closed Bearer auth, rejects cross-origin, and serves /health /status /reload /test-match", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "user-channel-srv-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -183,6 +360,7 @@ test("HTTP host service enforces fail-closed Bearer auth, rejects cross-origin, 
   assert.equal(hNoTok.ok, true);
   assert.equal(hNoTok.authConfigured, false);
   assert.equal((await fetch(`${baseNoTok}/status`)).status, 503);
+  assert.equal((await fetch(`${baseNoTok}/activity`)).status, 503);
   assert.equal((await fetch(`${baseNoTok}/reload`, { method: "POST" })).status, 503);
 
   // 2. Configured token -> full auth + reload + dry-run match
@@ -234,7 +412,8 @@ test("HTTP host service enforces fail-closed Bearer auth, rejects cross-origin, 
     agents: { coder: { botId: "cli_a1b2c3d4e5f60001" } },
     rules: [
       { name: "r1", agent: "coder", on: { command: "/coder" }, scope: "self", reply: "send" },
-      { name: "dm-at", agent: "coder", on: { dm_mention: "me" } },
+      { name: "dm-at", agent: "coder", on: { dm_mention: "me" }, dmKeyword: "请确认" },
+      { name: "follow-up", agent: "coder", on: { mention_keyword: "待跟进" }, scope: "any", ownerSkipsKeyword: true },
     ],
   });
 
@@ -262,12 +441,13 @@ test("HTTP host service enforces fail-closed Bearer auth, rejects cross-origin, 
   const dmTest = (data) => fetch(`${base}/test-match`, {
     method: "POST",
     headers: { ...auth, "content-type": "application/json" },
-    body: JSON.stringify({ text: "@我 看一下", ...data }),
+    body: JSON.stringify({ text: "请确认一下", ...data }),
   }).then((r) => r.json());
   const missing = await dmTest({ chatType: "p2p", atMe: true, owner: "legacy_alias" });
   assert.equal(missing.matched, false);
   assert.equal(missing.plan, null);
   assert.deepEqual(missing.warnings, st.warnings);
+  assert.equal((await dmTest({ chatType: "group", atMe: true, senderRole: "login_owner" })).matched, false);
 
   await installCredentialsFile(dir, { ...credentials, user_id: "u_9" });
   const recovered = await fetch(`${base}/reload`, { method: "POST", headers: auth }).then((r) => r.json());
@@ -278,8 +458,14 @@ test("HTTP host service enforces fail-closed Bearer auth, rejects cross-origin, 
   assert.deepEqual((await fetch(`${base}/status`, { headers: auth }).then((r) => r.json())).warnings, []);
   assert.equal((await dmTest({ chatType: "p2p", mentions: [{ id: "legacy_alias" }] })).matched, false);
   assert.equal((await dmTest({ chatType: "p2p", mentions: [{ id: "u_9" }] })).plan.rule, "dm-at");
+  assert.equal((await dmTest({ chatType: "p2p", atMe: true, text: "看一下" })).matched, false);
   assert.equal((await dmTest({ chatType: "p2p", atMe: false })).matched, false);
   assert.equal((await dmTest({ chatType: "group", atMe: true })).matched, false);
+  assert.equal((await dmTest({ chatType: "group", atMe: true, senderRole: "login_owner" })).plan.rule, "follow-up");
+  assert.equal((await dmTest({ chatType: "group", atMe: true, senderRole: "peer" })).matched, false);
+  assert.equal((await dmTest({ chatType: "group", senderRole: "login_owner" })).matched, false);
+  assert.equal((await dmTest({ chatType: "topic_group", atMe: true, text: "待跟进" })).plan.rule, "follow-up");
+  assert.equal((await dmTest({ chatType: "topic_group", text: "待跟进" })).matched, false);
 
   // Observed chats endpoint
   srv.observedChats.record("7000000000000000042", { isOwner: true, ts: 1700000000000, chatType: "p2p" });
@@ -295,6 +481,157 @@ test("HTTP host service enforces fail-closed Bearer auth, rejects cross-origin, 
   assert.equal(existsSync(join(dir, "private", "creds.json")), false);
   const stAfter = await fetch(`${base}/status`, { headers: auth }).then((r) => r.json());
   assert.equal(stAfter.credentials.valid, false);
+});
+
+test("the activity endpoint is authenticated, non-cacheable, and the only status route with message previews", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "user-channel-activity-"));
+  const configPath = join(dir, "config.json");
+  const alias = "zhxiqi's cli";
+  const botId = "cli_a1b2c3d4e5f60001";
+  let engine;
+  const srv = createUserChannelServer({
+    pluginHome: dir,
+    configPath,
+    ledgerPath: join(dir, "ledger.json"),
+    lockPath: join(dir, "user-channel.lock"),
+    token: "test-host-token",
+    autoStart: false,
+    engineFactory(opts) {
+      engine = new UserChannelEngine({
+        ...opts,
+        logFn() {},
+        client: { async react() {}, async unreact() {}, async sendText() { return "reply-id"; } },
+        executor: async (spec) => spec.botId === botId ? "fixture reply body" : "",
+      });
+      engine.runLoop = async () => {};
+      return engine;
+    },
+  });
+  t.after(async () => {
+    await srv.stopService();
+    srv.server.closeAllConnections?.();
+    await new Promise((resolve) => srv.server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise((resolve, reject) =>
+    srv.server.once("error", reject).listen(0, "127.0.0.1", resolve)
+  );
+  const base = `http://127.0.0.1:${srv.server.address().port}`;
+  const headers = { authorization: "Bearer test-host-token" };
+  const getActivity = () => fetch(`${base}/activity`, { headers });
+  assert.deepEqual(await (await getActivity()).json(), { ok: true, records: [] });
+
+  await installCredentialsFile(dir, { cookies: { session: "fixture-private-cookie" }, device_id: "test-device" });
+  await writeConfigFile(configPath, {
+    enabled: true,
+    ownerId: "owner",
+    agents: { [alias]: { botId } },
+    rules: [{ name: "test-rule", agent: alias, on: { command: "/test" } }],
+  });
+  assert.equal((await srv.reconcile()).ok, true);
+  await engine.onMessages([
+    { type: "TEXT", id: "irrelevant", chat: "chat-1", sender: "other", text: "unrelated text" },
+    { type: "TEXT", id: "trigger-id", chat: "chat-1", chatType: "group", sender: "owner", text: "/test fixture prompt" },
+  ]);
+  await engine.waitIdle();
+
+  const denied = await fetch(`${base}/activity`);
+  assert.equal(denied.status, 401);
+  assert.doesNotMatch(await denied.text(), /fixture prompt|fixture reply body/);
+  assert.equal((await fetch(`${base}/activity`, { headers: { ...headers, origin: "https://evil.example" } })).status, 403);
+  const allowed = await getActivity();
+  assert.equal(allowed.status, 200);
+  assert.equal(allowed.headers.get("cache-control"), "no-store");
+  const text = await allowed.text();
+  assert.doesNotMatch(text, /fixture-private-cookie|unrelated text|test-host-token/);
+  const { records } = JSON.parse(text);
+  assert.equal(records.length, 1);
+  assert.equal(records[0].rule, "test-rule");
+  assert.equal(records[0].agent, alias);
+  assert.equal(records[0].chatId, "chat-1");
+  assert.equal(records[0].status, "replied");
+  assert.equal(records[0].messagePreview, "/test fixture prompt");
+  assert.equal(records[0].replyPreview, "fixture reply body");
+  for (const route of ["/health", "/status"]) {
+    const res = await fetch(`${base}${route}`, { headers });
+    assert.equal(res.status, 200);
+    assert.doesNotMatch(await res.text(), /fixture prompt|fixture reply body/);
+  }
+  assert.equal((await srv.reconcile()).ok, true);
+  assert.deepEqual(await (await getActivity()).json(), { ok: true, records: [] }, "config reload clears in-memory records");
+});
+
+test("authenticated status enriches observed group names in the background without persisting them", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "user-channel-group-names-"));
+  const configPath = join(dir, "config.json");
+  const groupId = "7000000000000000001";
+  const peerId = "7000000000000000002";
+  let engine;
+  let finishLookup;
+  const pending = new Promise((resolve) => { finishLookup = resolve; });
+  const lookups = [];
+  const srv = createUserChannelServer({
+    pluginHome: dir,
+    configPath,
+    ledgerPath: join(dir, "ledger.json"),
+    lockPath: join(dir, "user-channel.lock"),
+    token: "group-test-token",
+    autoStart: false,
+    engineFactory(opts) {
+      engine = new UserChannelEngine({
+        ...opts,
+        client: { async getGroupName(_creds, id) { lookups.push(id); return pending; } },
+      });
+      engine.runLoop = async () => {
+        engine.linkState = "up";
+        engine._credentials = { user_id: "fixture" };
+      };
+      return engine;
+    },
+  });
+  t.after(async () => {
+    finishLookup("");
+    await srv.stopService();
+    srv.server.closeAllConnections?.();
+    if (srv.server.listening) await new Promise((resolve) => srv.server.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise((resolve, reject) =>
+    srv.server.once("error", reject).listen(0, "127.0.0.1", resolve)
+  );
+  const base = `http://127.0.0.1:${srv.server.address().port}`;
+  const headers = { authorization: "Bearer group-test-token" };
+  const read = (route) => fetch(`${base}${route}`, { headers }).then((res) => res.json());
+  await installCredentialsFile(dir, { cookies: { session: "fixture" }, device_id: "fixture", user_id: "fixture" });
+  await writeConfigFile(configPath, {
+    enabled: true,
+    agents: { coder: { botId: "cli_a1b2c3d4e5f60001" } },
+    rules: [{ name: "test-rule", agent: "coder", on: { command: "/test" } }],
+  });
+  assert.equal((await srv.reconcile()).ok, true);
+  srv.observedChats.record(groupId, { chatType: "group", ts: 200 });
+  srv.observedChats.record(peerId, { chatType: "p2p", ts: 100 });
+
+  assert.equal((await fetch(`${base}/status`)).status, 401);
+  await read("/health");
+  const before = (await read("/chats")).chats;
+  assert.deepEqual(lookups, [], "unauthenticated status, health and cache-only chats cannot start a group lookup");
+
+  const first = await read("/status");
+  assert.deepEqual(first.observedChats, before, "status does not block on the remote group lookup");
+  assert.deepEqual(lookups, [groupId]);
+  finishLookup("Fixture group title");
+  await engine._groupNames._inFlight;
+  const after = (await read("/status")).observedChats;
+  assert.deepEqual(after, [{ ...before[0], chatName: "Fixture group title" }, before[1]]);
+  assert.deepEqual((await read("/chats")).chats, after);
+  assert.deepEqual(lookups, [groupId], "subsequent polls use the cache");
+
+  await srv.observedChats.flush();
+  const stored = JSON.parse(readFileSync(join(dir, "observed-chats.json"), "utf8"));
+  assert.deepEqual(stored.chats, before, "group names are display-only metadata, not saved observations");
+  engine.stop();
+  assert.deepEqual((await read("/chats")).chats, before, "a stopped engine does not expose cached names");
 });
 
 test("HTTP host service drives QR login endpoints (/login/start, /login/select-tenant, /login/cancel) with fail-closed auth", async (t) => {

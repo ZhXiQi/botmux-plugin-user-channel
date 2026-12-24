@@ -70,10 +70,16 @@ export async function runHeadlessAgent(
     runner = defaultSpawnRunner,
     pollIntervalMs = 2_000,
     logFn = () => {},
+    onFailure = () => {},
   } = {}
 ) {
+  // Report only machine-readable reasons, never raw CLI output or the prompt.
+  const fail = (code) => {
+    onFailure(code);
+    return "";
+  };
   const botId = String(spec?.botId || "").trim();
-  if (!botId) return "";
+  if (!botId) return fail("agent_missing");
 
   const timeoutSec = Math.max(30, Math.min(3600, Math.round(Number(spec?.timeoutSeconds || 600))));
   const promptPath = join(tmpdir(), `user-channel-${randomUUID()}.md`);
@@ -105,7 +111,7 @@ export async function runHeadlessAgent(
         status: startRes.status,
         timedOut: startRes.timedOut,
       });
-      return "";
+      return fail(startRes.timedOut ? "agent_start_timeout" : "agent_start_failed");
     }
 
     const accepted = parseJsonTail(startRes.stdout) || {};
@@ -115,7 +121,7 @@ export async function runHeadlessAgent(
     const triggerId = String(trigger.triggerId || "").trim();
     if (!accepted.ok || !headlessId || !triggerId) {
       logFn("agent_accept_invalid", { botId });
-      return "";
+      return fail("agent_accept_invalid");
     }
 
     const deadline = Date.now() + timeoutSec * 1000;
@@ -132,7 +138,7 @@ export async function runHeadlessAgent(
         if (state === "completed" || state === "failed" || state === "interrupted" || state === "not_found") {
           if (state !== "completed") {
             logFn("agent_turn_terminal", { botId, state });
-            return "";
+            return fail(`agent_turn_${state}`);
           }
           const output = payload.output;
           return output && typeof output === "object" ? String(output.content || "") : "";
@@ -143,7 +149,7 @@ export async function runHeadlessAgent(
     }
 
     logFn("agent_timeout", { botId, timeoutSec });
-    return "";
+    return fail("agent_timeout");
   } finally {
     await unlink(promptPath).catch(() => {});
   }

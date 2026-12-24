@@ -1,4 +1,4 @@
-# User Channel — Botmux 社区插件（v0.2.1-dm.5）
+# User Channel — Botmux 社区插件（v0.2.1-dm.13）
 
 以**你本人的飞书 / Lark 身份**实时读取消息流、按有序规则唤醒对应的 Botmux Headless Agent，并以**本人身份**回复或原地改写原生 Markdown 富文本结果（附带 `OnIt` / Agent 徽章 / `DONE` 表情生命周期）。
 
@@ -80,9 +80,10 @@ botmux plugin service start user-channel
 
 ## 仅一对一私聊 @我
 
-在 **Dashboard → 插件 → User Channel → 新增规则**中选择 Agent，触发类型选 **`dm_mention（仅一对一私聊 @我）`**。保留已有的群聊规则；新规则只在一对一私聊中生效。
+在 **Dashboard → 插件 → User Channel** 中，新增或编辑触发类型为 **`dm_mention（仅一对一私聊 @我）`** 的规则。此规则只在一对一私聊中生效，不影响已有群聊规则。
 
 - 只匹配真人用客户端直接 @ 当前扫码账号的文字或富文本，不区分谁发的，包括自己给自己发消息并 @ 自己。普通私聊、手打 `@名字`、机器人和群聊不命中这条规则。
+- **关键词（可选）**：留空时沿用原行为。填写后（例如「待跟进」），必须在**同一条私聊消息**中真实 @ 当前登录账号，且正文包含关键词（区分大小写）。只在 @ 显示名里出现关键词，或分两条消息发，不算命中。保存空白值即可取消关键词限制；已有规则无需迁移。
 - 新规则的 `scope` 固定为 `any`、回写固定为 `send`。两个白名单可留空，不用预先收集私聊 ID；填了则作为额外限制。没有证据证明是单聊、真人或 @ 到本人的消息不处理。
 - 只把触发消息交给 BotMux Agent，不附带同一私聊的其他消息。回复由现有用户通道发回原私聊，保留 AI 尾注。
 - 缺少登录账号的 `user_id` 时，Dashboard 和 CLI 会提示 `dm_mention` 暂不可用。这不影响其他规则；扫码或导入带 `user_id` 的有效凭据后即可恢复。手动设置 `owner_id` 不会代替登录账号 ID。
@@ -92,12 +93,35 @@ CLI 等价操作（将 `coder` 换成已配置的回复 Agent）：
 
 ```bash
 botmux user-channel:rule-add --name dm-at-me --agent coder --dm-mention
-botmux user-channel:test-match --chat-type p2p --at-me --text '请帮我确认一个问题'
+botmux user-channel:rule-add --name dm-at-me --dm-keyword '待跟进'
+botmux user-channel:test-match --chat-type p2p --at-me --text '待跟进：请帮我确认'
+# 清空可选关键词，不删除私聊 @我 规则
+botmux user-channel:rule-add --name dm-at-me --dm-keyword=
 ```
 
-用 CLI 把已有的 `dm_mention` 改为指令、普通提及或关键词时，新触发器默认恢复 `scope:self`。需要允许他人触发时，请显式指定 `--scope any`。
+配置文件中，关键词是规则的可选 `dmKeyword` 字段，`on` 仍为 `{ "dm_mention": "me" }`。CLI 更新规则时，不传 `--dm-keyword` 会保留原关键词。
+
+用 CLI 把已有的 `dm_mention` 改为其他触发类型时，新触发器默认恢复 `scope:self`。需要允许他人触发时，请显式指定 `--scope any`。
 
 协议依据（仅参考字段与枚举，无运行时依赖）：[`lark-bridge 0.6.0`](https://pypi.org/project/lark-bridge/0.6.0/) 的 `Message.chatType`/`FromType`；[`feishu-user-plugin 1.4.1`](https://www.npmjs.com/package/feishu-user-plugin/v/1.4.1) 的 `MessageEntity`、`TextContent` 和 `RichText`。
+
+## @我 + 关键词
+
+在 Dashboard 新增 **`mention_keyword（@我 + 关键词）`**，填写一个非空关键词，例如「待跟进」。默认要求**同一条文字或富文本消息**由真人从候选列表 `@` 当前登录账号，且正文包含该关键词（区分大小写）。关键词只出现在 `@` 的显示名里，或两项分开出现在两条消息里，都不算同时满足条件。手打 `@名字` 或只有飞书推送的 `atMe` 标记不算真实 @。
+
+私聊和群聊（含话题群）都可使用。只想在一对一私聊里使用组合条件，请编辑 `dm_mention` 的可选关键词，而不是另加这条规则。`mention_keyword` 默认范围是 `self`；要响应他人需选 `any`，建议用会话和发送人白名单缩小范围，并选择低权限 Agent。只把当前消息交给 Agent，不带聊天历史。缺少登录凭据的 `user_id` 时，规则暂不触发。
+
+**本人 @自己时免关键词（可选，默认关闭）**：开启后，当前扫码账号本人发的消息只需真实 @ 自己即可；他人仍需真实 @ 你且同一条正文包含关键词。以登录凭据 `user_id` 判断「本人」，不是手动设置的 `owner_id`。关键词仍须配置；触发范围、会话和发送人白名单均不变。配置文件中使用规则级布尔字段 `ownerSkipsKeyword`，不改变 `on` 结构。
+
+```bash
+botmux user-channel:rule-add --name at-follow-up --agent coder --mention-keyword '待跟进'
+botmux user-channel:test-match --chat-type group --at-me --text '待跟进：请帮我确认'
+# 对已有的 mention_keyword 规则开启免关键词；关闭时传 false
+botmux user-channel:rule-add --name at-follow-up --owner-skips-keyword=true
+botmux user-channel:test-match --chat-type group --sender-role login_owner --at-me --text '请帮我确认'
+```
+
+已有规则不会自动变更。如果希望某个会话**只在同时满足两个条件时**回复，请修改已有规则而非叠加一条新规则，并确认没有其他更宽的规则仍能独立触发。
 
 ---
 
@@ -108,12 +132,16 @@ botmux user-channel:test-match --chat-type p2p --at-me --text '请帮我确认�
 打开 **Botmux Dashboard → 插件 → User Channel**：
 
 1. **启动与扫码登录**：在「飞书 / Lark 账号登录」卡片选择区域（`飞书` 或 `Lark`），点击 **「扫码登录」**（若后台服务未运行会自动启动），用手机 App 扫一扫并确认；若账号归属多个企业/组织，直接在页面点选目标组织即可完成登录。
-2. **添加目标 Agent**：点击 **「+ 新增 Agent」**，从下拉菜单直接选择你已接入 Botmux 的机器人（无需手敲 `cli_...`）。
+2. **添加目标 Agent**：点击 **「+ 新增 Agent」**，从下拉菜单直接选择你已接入 Botmux 的机器人（无需手敲 `cli_...`）。别名可填 `zhxiqi's cli` 或 `研发助手（珠海）`；修改已有别名后，已关联的规则会在保存时一起更新。别名不能重复，去除首尾空白后须为 1–64 个单行可见字符（不能使用 `__proto__`）。目标 Bot ID 和触发指令的格式不变。
 3. **添加触发规则**：点击 **「+ 新增规则」**，设置指令（如 `/coder`）、选择对应 Agent、范围（建议先用 `self`）与回写模式（`send` / `edit`）。
 4. **启用并保存**：勾选 **「启用 User Channel 实时监听与唤醒」** → 点击 **「保存配置」**。
-5. **试跑与白名单**：可在页面底部直接输入消息点击 **「测试匹配」** 验证规则；监听收到消息后，「最近活跃会话」面板会列出数字群 ID，支持一键加入群白名单。
+5. **试跑与白名单**：可在页面底部直接输入消息点击 **「测试匹配」** 验证规则；「最近活跃会话」面板会显示群名、数字会话 ID 和计数。点击 **「+ 白名单」** 填入的仍是 ID，不受群改名或重名影响。
+
+群名由当前登录账号在后台按需只读查询，仅补全列表里的已观察群聊和话题群，不读取历史消息或查询私聊名称。名称只在内存中缓存，通常随面板下一次刷新出现；取不到时仍可按 ID 使用白名单。旧的会话记录不需要重新收消息即可尝试补全。
 
 ### 方式二：CLI 子命令（12 个命令全覆盖）
+
+CLI 中含空格或单引号的别名可用双引号包裹，例如 `--name "zhxiqi's cli"` 或 `--agent "zhxiqi's cli"`。
 
 ```bash
 # 1. 终端直接扫码登录飞书（国际版加 --region lark；多组织可附带 --tenant <序号|组织名>）
@@ -144,13 +172,22 @@ botmux user-channel:rules
 
 ---
 
+## Dashboard 最近处理记录
+
+在 **后台服务状态** 下方查看「最近处理记录」。每次实际命中并通过去重的消息对应一条记录，按命中时间最新在前。可筛选「只看失败」，列表随后台状态自动刷新，也可手动点「刷新」。
+
+- 列表展示命中时间、规则名、会话类型与 ID，以及排队中、处理中、回写成功或处理失败。消息推送没有可靠群名时只显示会话 ID，不额外联网查群名。
+- 展开后查看 Agent、耗时、发新消息 / 原地改写、触发消息和回写正文预览，以及网关返回的消息 ID（话题消息也展示根消息 ID）。失败时区分 Agent 未返回或超时，以及发送 / 改写失败，并显示可用的 HTTP / 网关状态码。未成功回写的候选内容不显示为已回复；已发送的空回复占位会单独标注。
+- 只保留当前监听实例最近 50 条，单条正文预览最长 1000，记录不写磁盘、不回填旧消息。重载、停止或重启监听会清空，不会在普通状态接口、健康检查或服务日志中输出消息预览。
+
 ## 本地 HTTP 观测与控制端点
 
 Host Service 仅监听 `127.0.0.1:9364`（可通过环境变量 `PORT` 覆盖）；除 `/health` 外均强制 Bearer 令牌校验（未注入 token 返回 `503`）：
 
 - `GET /health`：最小存活信息（`enabled`、`state`、`linkState`、`credentialsReady`、`authConfigured`、`lastError`，不含任何凭据或正文）。
-- `GET /status`：脱敏配置摘要、登录态与当前账号信息、活跃扫码登录状态、连接状态、计数、最近事件与最近活跃会话列表。
-- `GET /chats`：返回最近活跃会话数字 ID 列表。
+- `GET /status`：脱敏配置摘要、登录态与当前账号信息、活跃扫码登录状态、连接状态、计数、最近事件与最近活跃会话列表（适用时后台补全群名）。
+- `GET /activity`：当前监听实例最近 50 条处理记录（含限长正文预览），仅限已认证管理请求，响应禁止缓存。
+- `GET /chats`：返回最近活跃会话数字 ID 列表及已缓存的群名。
 - `POST /login/start`：启动飞书 / Lark 扫码登录，返回内联 SVG 二维码 `qrDataUrl`。
 - `POST /login/select-tenant`：多组织账号选择目标组织。
 - `POST /login/cancel`：取消进行中的扫码登录。

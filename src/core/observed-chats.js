@@ -11,6 +11,77 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 
 const CHAT_TYPES = new Set(["p2p", "group", "topic_group"]);
+const DISPLAYED_CHATS = 12;
+const GROUP_NAME_LIMIT = 100;
+const GROUP_NAME_TTL = 60 * 60_000;
+const MISSING_NAME_TTL = 5 * 60_000;
+const LOOKUP_INTERVAL = 15_000;
+const LOOKUP_BACKOFF = 60_000;
+
+function isLookupGroup(chat) {
+  return (chat.chatType === "group" || chat.chatType === "topic_group")
+    && typeof chat.chatId === "string" && /^[1-9]\d{0,19}$/.test(chat.chatId);
+}
+
+// Names are optional display metadata. Cache them in memory for this credential
+// session only, independently of the persisted observations and rule matching.
+export class ObservedGroupNames {
+  constructor({ nowFn = Date.now } = {}) {
+    this.nowFn = nowFn;
+    this._inFlight = null;
+    this.clear();
+  }
+
+  clear(credentials = null) {
+    this._credentials = credentials;
+    this._names = new Map();
+    this._nextLookupAt = 0;
+  }
+
+  annotate(chats, credentials, lookup = null) {
+    if (this._credentials !== credentials) this.clear(credentials);
+    if (!credentials) return chats;
+    const now = this.nowFn();
+    if (lookup && !this._inFlight && now >= this._nextLookupAt) {
+      const dueIds = chats.slice(0, DISPLAYED_CHATS)
+        .filter((chat) => isLookupGroup(chat) && (this._names.get(chat.chatId)?.expiresAt ?? 0) <= now)
+        .map((chat) => chat.chatId);
+      if (dueIds.length) {
+        this._nextLookupAt = now + LOOKUP_INTERVAL;
+        this._inFlight = this._resolve(dueIds, lookup, this._names).finally(() => { this._inFlight = null; });
+      }
+    }
+    return chats.map((chat) => {
+      const cached = isLookupGroup(chat) ? this._names.get(chat.chatId) : null;
+      return cached?.name && now < cached.expiresAt ? { ...chat, chatName: cached.name } : chat;
+    });
+  }
+
+  async _resolve(ids, lookup, cache) {
+    for (const id of new Set(ids)) {
+      if (cache !== this._names) break;
+      let name = "";
+      let backoff = false;
+      try {
+        name = await lookup(id);
+      } catch (err) {
+        // An inaccessible group should not hide the others. A session, rate
+        // limit, network or upstream failure should stop the whole batch.
+        backoff = ![400, 403, 404].includes(err?.httpStatus);
+      }
+      if (cache !== this._names) break;
+      const now = this.nowFn();
+      cache.delete(id);
+      cache.set(id, { name, expiresAt: now + (name ? GROUP_NAME_TTL : MISSING_NAME_TTL) });
+      if (cache.size > GROUP_NAME_LIMIT) cache.delete(cache.keys().next().value);
+      if (backoff) {
+        // Do not rotate through other chats while the same gateway is failing.
+        this._nextLookupAt = now + LOOKUP_BACKOFF;
+        break;
+      }
+    }
+  }
+}
 
 export class ObservedChatsStore {
   constructor(filePath, { maxEntries = 100, flushDelayMs = 3_000 } = {}) {

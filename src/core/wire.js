@@ -7,6 +7,7 @@
  * - Packet:      { sid=1, payloadType=2, cmd=3, status=4, payload=5, cid=6 }
  * - PushMessages (cmd 6): messages map (field 1), atMe map (field 9)
  * - PutMessage   (cmd 5): send text/RichText (optional rootId/parentId for thread replies)
+ * - GetGroupInfo (cmd 64): read group metadata by numeric chat ID
  * - EditMessage  (cmd 900010): edit own message in place
  * - Reaction     (cmd 25 / 26): add / remove emoji reaction
  * - Heartbeat    (cmd 4) & Ack (cmd 1)
@@ -42,6 +43,7 @@ export const CMD_PUT_MESSAGE = 5;
 export const CMD_PUSH_MESSAGES = 6;
 export const CMD_REACTION_PUT = 25;
 export const CMD_REACTION_DELETE = 26;
+export const CMD_GET_GROUP_INFO = 64;
 export const CMD_EDIT_MESSAGE = 900010;
 
 // ---------- Encoding ----------
@@ -407,6 +409,11 @@ export function putTextPacket(text, chatId, cid, requestId = "", opts = {}) {
   return wrapFrame(putMessagePayload(text, chatId, cid, requestId, opts));
 }
 
+// GetGroupInfoRequest.chatId = 1, as documented by feishu-user-plugin 1.4.1.
+export function getGroupInfoPayload(chatId, requestId = "") {
+  return wrapPacket(CMD_GET_GROUP_INFO, stringField(1, chatId), requestId);
+}
+
 export function editMessagePayload(
   msgId,
   text,
@@ -546,7 +553,7 @@ function mentionsOf(richFields, dictionary) {
   for (const ref of refs) {
     const raw = dictionary.get(ref);
     if (!raw) {
-      // Preserve v0.2.0's original mention-rule fallback, not for dm_mention.
+      // Preserve v0.2.0's original mention-rule fallback, not for strict triggers.
       legacyMentionIds.push(ref);
       continue;
     }
@@ -560,7 +567,7 @@ function mentionsOf(richFields, dictionary) {
 }
 
 function extractRichElements(richFields, dictionary) {
-  if (dictionary.size === 0) return "";
+  if (dictionary.size === 0) return { text: "", textWithoutMentions: "" };
   const order = [...dictionary.keys()];
   const elementIds = getAllFields(richFields, 1)
     .filter((v) => Buffer.isBuffer(v))
@@ -568,6 +575,12 @@ function extractRichElements(richFields, dictionary) {
   const roots = elementIds.length ? elementIds.filter((k) => dictionary.has(k)) : [...order];
   const visited = new Set();
   const parts = [];
+  const bodyParts = [];
+
+  function append(text) {
+    parts.push(text);
+    bodyParts.push(text);
+  }
 
   function walk(key) {
     if (visited.has(key) || !dictionary.has(key)) return;
@@ -580,38 +593,42 @@ function extractRichElements(richFields, dictionary) {
       .map((v) => v.toString("utf8"));
     if (children.length > 0) {
       for (const child of children) walk(child);
-      if (tag === TAG_P || tag === TAG_QUOTE) parts.push("\n");
+      if (tag === TAG_P || tag === TAG_QUOTE) append("\n");
       return;
     }
     if (!Buffer.isBuffer(prop)) return;
     if ([1, 3, 7, 8, 9, 17].includes(tag)) {
       const content = getField(decodeFields(prop), 1);
       if (Buffer.isBuffer(content)) {
-        parts.push(content.toString("utf8"));
-        if (tag === TAG_P) parts.push("\n");
+        append(content.toString("utf8"));
+        if (tag === TAG_P) append("\n");
       }
     } else if (tag === TAG_A) {
       const pf = decodeFields(prop);
       const label = getField(pf, 2) || getField(pf, 1);
-      if (Buffer.isBuffer(label)) parts.push(label.toString("utf8"));
+      if (Buffer.isBuffer(label)) append(label.toString("utf8"));
     } else if (tag === TAG_CODE_BLOCK) {
       const codeBody = getField(decodeFields(prop), 2);
-      if (Buffer.isBuffer(codeBody)) parts.push(`${codeBody.toString("utf8")}\n`);
+      if (Buffer.isBuffer(codeBody)) append(`${codeBody.toString("utf8")}\n`);
     } else if (tag === TAG_AT) {
       const atText = getField(decodeFields(prop), 2);
       if (Buffer.isBuffer(atText)) parts.push(atText.toString("utf8"));
+      bodyParts.push("\n");
     }
   }
 
   for (const r of roots) walk(r);
+  // Only the rendered body counts toward the combined trigger. Keep the
+  // legacy text extraction's dictionary fallback for the other rules.
+  const textWithoutMentions = bodyParts.join("").replace(/\n+$/, "");
   for (const leftover of order) {
     if (!visited.has(leftover)) walk(leftover);
   }
-  return parts.join("").replace(/\n+$/, "");
+  return { text: parts.join("").replace(/\n+$/, ""), textWithoutMentions };
 }
 
 function decodeMessageContent(contentBuf, type) {
-  const empty = { text: "", mentions: [], legacyMentionIds: [] };
+  const empty = { text: "", textWithoutMentions: "", mentions: [], legacyMentionIds: [] };
   if (!contentBuf.length || (type !== MSG_TYPE_TEXT && type !== MSG_TYPE_POST)) return empty;
   let parsed;
   try {
@@ -628,8 +645,10 @@ function decodeMessageContent(contentBuf, type) {
     try {
       const rich = decodeFields(raw);
       const dictionary = richDictionary(rich);
+      const { text, textWithoutMentions } = extractRichElements(rich, dictionary);
       return {
-        text: extractRichElements(rich, dictionary) || asString(getField(rich, 2)) || plain,
+        text: text || asString(getField(rich, 2)) || plain,
+        textWithoutMentions,
         ...mentionsOf(rich, dictionary),
       };
     } catch {
@@ -700,6 +719,26 @@ export function decodeMessageId(responseRaw) {
   } catch {
     return "";
   }
+}
+
+export function decodeGroupName(payload, chatId) {
+  try {
+    // The web gateway can return either a Chat or a map entry { id, Chat }.
+    // Ignore auxiliary entities and never infer a name for another ID.
+    for (const raw of getAllFields(decodeFields(payload), 1)) {
+      if (!Buffer.isBuffer(raw)) continue;
+      const entry = decodeFields(raw);
+      if (asString(getField(entry, 1)) !== chatId) continue;
+      const value = getField(entry, 2);
+      const chat = Buffer.isBuffer(value) ? decodeFields(value) : entry;
+      const type = getField(chat, 2);
+      if (asString(getField(chat, 1)) !== chatId || (type !== 2n && type !== 3n)) continue;
+      return asString(getField(chat, 4)).replace(/[\p{Cc}\p{Zl}\p{Zp}]+/gu, " ").trim().slice(0, 256).toWellFormed();
+    }
+  } catch {
+    // Unknown or malformed group metadata is not a name.
+  }
+  return "";
 }
 
 export function decodePush(payloadRaw) {

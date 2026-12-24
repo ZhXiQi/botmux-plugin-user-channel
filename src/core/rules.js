@@ -7,21 +7,31 @@
  *   (e.g. when someone `@` mentions the owner in an allowlisted chat).
  * - `dm_mention` needs a confirmed P2P chat, a human sender (including the
  *   owner), and a direct mention of the active login identity. Missing
- *   metadata never implies a match.
+ *   metadata never implies a match. An optional `dmKeyword` can further
+ *   restrict the match to a keyword in the same message's body.
+ * - `mention_keyword` needs a direct mention and a keyword in the same
+ *   message's body, unless `ownerSkipsKeyword` is enabled and the sender is
+ *   the active login identity. The exception never bypasses the mention.
  * - Messages ending with the configured AI reply suffix or quote footer never trigger,
  *   preventing self-trigger loops.
  * - Rules are evaluated strictly in configured order (first match wins).
  */
 
 export const DM_MENTION = "dm_mention";
-export const TRIGGER_KINDS = Object.freeze(["command", "mention", DM_MENTION, "keyword"]);
+export const MENTION_KEYWORD = "mention_keyword";
+export const TRIGGER_KINDS = Object.freeze(["command", "mention", DM_MENTION, "keyword", MENTION_KEYWORD]);
 export const SCOPES = Object.freeze(["self", "any"]);
 export const REPLY_MODES = Object.freeze(["send", "edit"]);
 export const DEFAULT_SUFFIX = "\n\n> 🤖 AI Reply";
 export const COMMAND_RE = /^\/[a-z0-9][a-z0-9_-]{0,31}$/;
 
 export function isMentionTrigger(kind) {
+  // These two have a fixed trigger value ("me"); mention_keyword takes text.
   return kind === "mention" || kind === DM_MENTION;
+}
+
+export function isKeywordTrigger(kind) {
+  return kind === "keyword" || kind === MENTION_KEYWORD;
 }
 
 const BOUNDARY_CHARS = new Set(["", " ", "\t", "\n", ":", "："]);
@@ -60,23 +70,25 @@ function mentionsOwner(message, owners) {
     || Boolean(message?.atMe || message?.at_me);
 }
 
-function isDirectMessageMention(message, loginOwnerId) {
+function isStructuredHumanMention(message, loginOwnerId) {
   const sender = String(message?.sender || "").trim();
   // Use the active login identity, not the configurable legacy owner alias.
   return Boolean(
     loginOwnerId && sender
     && String(message?.chat || "").trim()
-    && message.chatType === "p2p" && message.senderType === "user" && !message.deleted
+    && message.senderType === "user" && !message.deleted
     && mentionTargets(message).some((m) => m?.id === loginOwnerId)
   );
 }
 
 export class CompiledRule {
-  constructor({ name, agent, kind, value, scope, reply, chats, senders, description }) {
+  constructor({ name, agent, kind, value, dmKeyword, ownerSkipsKeyword, scope, reply, chats, senders, description }) {
     this.name = name;
     this.agent = agent;
     this.kind = kind;
     this.value = value;
+    this.dmKeyword = dmKeyword;
+    this.ownerSkipsKeyword = ownerSkipsKeyword;
     this.scope = scope;
     this.reply = reply;
     this.chats = new Set(chats || []);
@@ -145,7 +157,10 @@ export function compileRule(raw, index = 0) {
     if (!COMMAND_RE.test(value)) {
       throw new RuleError(`${name}: command must look like /name (lowercase)`);
     }
-  } else if (kind === "keyword") {
+  } else if (isKeywordTrigger(kind)) {
+    if (kind === MENTION_KEYWORD && typeof rawValue !== "string") {
+      throw new RuleError(`${name}: mention_keyword requires a non-empty keyword string`);
+    }
     value = String(rawValue || "").trim();
     if (!value) {
       throw new RuleError(`${name}: keyword cannot be empty`);
@@ -155,6 +170,21 @@ export function compileRule(raw, index = 0) {
       throw new RuleError(`${name}: dm_mention must be "me"`);
     }
     value = "me";
+  }
+
+  if (raw.dmKeyword !== undefined && typeof raw.dmKeyword !== "string") {
+    throw new RuleError(`${name}: dmKeyword must be a string`);
+  }
+  const dmKeyword = raw.dmKeyword?.trim() ?? "";
+  if (dmKeyword && kind !== DM_MENTION) {
+    throw new RuleError(`${name}: dmKeyword is only valid for dm_mention`);
+  }
+  const { ownerSkipsKeyword = false } = raw;
+  if (typeof ownerSkipsKeyword !== "boolean") {
+    throw new RuleError(`${name}: ownerSkipsKeyword must be a boolean`);
+  }
+  if (ownerSkipsKeyword && kind !== MENTION_KEYWORD) {
+    throw new RuleError(`${name}: ownerSkipsKeyword is only valid for mention_keyword`);
   }
 
   const scope = String(raw.scope || (kind === DM_MENTION ? "any" : "self")).trim();
@@ -176,6 +206,8 @@ export function compileRule(raw, index = 0) {
     agent,
     kind,
     value,
+    dmKeyword,
+    ownerSkipsKeyword,
     scope,
     reply,
     chats,
@@ -217,7 +249,18 @@ export function matchMessage(message, rules, owner, suffix = DEFAULT_SUFFIX, { l
   for (const rule of rules) {
     if (!rule.allows(message, owners)) continue;
     if (rule.kind === "mention" && !mentionsOwner(message, owners)) continue;
-    if (rule.kind === DM_MENTION && !isDirectMessageMention(message, loginOwner)) continue;
+    const isDmMention = rule.kind === DM_MENTION;
+    const isMentionKeyword = rule.kind === MENTION_KEYWORD;
+    const strictMention = isDmMention || isMentionKeyword;
+    if (strictMention) {
+      if (isDmMention && message.chatType !== "p2p") continue;
+      if (!isStructuredHumanMention(message, loginOwner)) continue;
+      const keyword = isDmMention ? rule.dmKeyword : rule.value;
+      // The legacy/configurable owner set must not grant this exception.
+      const skipKeyword = isMentionKeyword && rule.ownerSkipsKeyword === true
+        && String(message.sender || "").trim() === loginOwner;
+      if (keyword && !skipKeyword && !String(message.textWithoutMentions ?? "").includes(keyword)) continue;
+    }
     if (rule.kind === "keyword" && !text.includes(rule.value)) continue;
     const prompt = rule.promptFor(message);
     if (prompt === null) continue;
@@ -227,25 +270,32 @@ export function matchMessage(message, rules, owner, suffix = DEFAULT_SUFFIX, { l
       prompt,
       reply: rule.reply,
       command: rule.kind === "command" ? rule.value : "",
-      ...(rule.kind === DM_MENTION ? { useChatContext: false } : {}),
+      ...(strictMention ? { useChatContext: false } : {}),
     };
   }
   return null;
 }
 
-// Simulate the message, not the login identity needed by dm_mention.
+// Simulate the message body and mention separately, not the login identity.
 export function matchTestMessage(input, rules, owner, suffix, { loginOwnerId = "" } = {}) {
-  const { text, chat, chatType, sender, mentions, atMe } = input;
+  const { text, chat, chatType, sender, senderRole, mentions, atMe } = input;
   const isDm = chatType === "p2p";
+  const knownChatType = isDm || chatType === "group" || chatType === "topic_group";
   const isAtMe = atMe === true;
   const loginOwner = String(loginOwnerId || "").trim();
   const simulatedOwner = owner || loginOwner || "owner_self";
+  let simulatedPeer = "dry_run_peer";
+  while (simulatedPeer === loginOwner || simulatedPeer === String(simulatedOwner).trim()) simulatedPeer += "_";
+  const defaultSender = senderRole === "login_owner" ? loginOwner
+    : senderRole === "peer" || isDm ? simulatedPeer : simulatedOwner;
+  const body = String(text ?? "");
   return matchMessage({
     type: "TEXT",
-    text: String(text ?? ""),
-    chat: String(chat || (isDm ? "dry_run_chat" : "")),
+    text: body,
+    textWithoutMentions: body,
+    chat: String(chat || (knownChatType ? "dry_run_chat" : "")),
     chatType,
-    sender: String(sender ?? (isDm ? "dry_run_peer" : simulatedOwner)),
+    sender: String(sender ?? defaultSender),
     senderType: "user",
     mentions: [...(Array.isArray(mentions) ? mentions : []), ...(isAtMe && loginOwner ? [{ id: loginOwner }] : [])],
     atMe: isAtMe,

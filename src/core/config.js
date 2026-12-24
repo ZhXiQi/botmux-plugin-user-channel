@@ -7,11 +7,12 @@
 import { randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, rename, stat, unlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { DEFAULT_SUFFIX, DM_MENTION, compileRules, RuleError } from "./rules.js";
+import { DEFAULT_SUFFIX, DM_MENTION, MENTION_KEYWORD, compileRules, RuleError } from "./rules.js";
 import { validateCredentialsObject } from "./client.js";
 
 export const APP_ID_RE = /^cli_[a-zA-Z0-9]{4,64}$/;
-export const AGENT_NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+// An alias is a display label and a JSON key, not a command or a Bot ID.
+export const AGENT_NAME_RE = /^(?!__proto__$)[^\p{C}\p{Zl}\p{Zp}]{1,64}$/u;
 export const RULE_NAME_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
 export const ALLOWED_REGIONS = new Set(["feishu", "lark"]);
 export const ALLOWED_EFFORTS = new Set(["", "low", "medium", "high", "xhigh", "max", "ultra"]);
@@ -28,6 +29,10 @@ export const DEFAULTS = Object.freeze({
   agents: {},
   rules: [],
 });
+
+export function normalizeAgentName(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
 
 function clampInt(raw, fallback, min, max) {
   const n = Number(raw);
@@ -63,22 +68,25 @@ export function normalizeAgentSpec(raw) {
 
 function normalizeAgents(rawAgents) {
   if (!rawAgents || typeof rawAgents !== "object" || Array.isArray(rawAgents)) return {};
-  const out = {};
-  for (const [rawKey, rawVal] of Object.entries(rawAgents)) {
-    const key = String(rawKey || "").trim();
-    if (!key) continue;
-    out[key] = normalizeAgentSpec(rawVal);
-  }
-  return out;
+  const entries = Object.entries(rawAgents).map(([name, spec]) => [name, normalizeAgentSpec(spec)]);
+  const trimmed = entries.map(([name, spec]) => [normalizeAgentName(name), spec]);
+  // Keep colliding raw keys for validation instead of silently selecting a different Bot.
+  const unique = new Set(trimmed.map(([name]) => name)).size === trimmed.length;
+  return Object.fromEntries(unique ? trimmed : entries);
 }
 
 export function normalizeRuleEntry(raw) {
   const src = raw && typeof raw === "object" ? raw : {};
   const on = src.on && typeof src.on === "object" && !Array.isArray(src.on) ? { ...src.on } : {};
+  // Keep invalid types for compileRule to reject rather than changing the filter.
+  const dmKeyword = typeof src.dmKeyword === "string" ? src.dmKeyword.trim() : src.dmKeyword;
+  const { ownerSkipsKeyword } = src;
   return {
     name: String(src.name ?? "").trim().slice(0, 64),
-    agent: String(src.agent ?? "").trim().slice(0, 64),
+    agent: normalizeAgentName(src.agent),
     on,
+    ...(dmKeyword === undefined || dmKeyword === "" ? {} : { dmKeyword }),
+    ...(ownerSkipsKeyword === undefined || ownerSkipsKeyword === false ? {} : { ownerSkipsKeyword }),
     scope: String(src.scope || (Object.hasOwn(on, DM_MENTION) ? "any" : "self")).trim(),
     reply: String(src.reply || "send").trim(),
     chats: uniqueStrings(src.chats),
@@ -114,8 +122,8 @@ export function validateConfig(cfg) {
   }
   const agentNames = Object.keys(cfg.agents || {});
   for (const [name, spec] of Object.entries(cfg.agents || {})) {
-    if (!AGENT_NAME_RE.test(name)) {
-      errors.push(`agent "${name}": name must match ^[a-z][a-z0-9_-]{0,31}$`);
+    if (!AGENT_NAME_RE.test(name) || name !== normalizeAgentName(name)) {
+      errors.push(`agent ${JSON.stringify(name)}: alias must be a unique single-line label of 1–64 printable characters (excluding "__proto__")`);
     }
     if (!APP_ID_RE.test(spec.botId || "")) {
       errors.push(`agent "${name}": botId must match cli_...`);
@@ -127,7 +135,7 @@ export function validateConfig(cfg) {
       if (!RULE_NAME_RE.test(r.name)) {
         errors.push(`rule "${r.name}": invalid rule name`);
       }
-      if (!Object.prototype.hasOwnProperty.call(cfg.agents || {}, r.agent)) {
+      if (!Object.hasOwn(cfg.agents || {}, r.agent)) {
         errors.push(`rule "${r.name}": unknown agent "${r.agent}"`);
       }
     }
@@ -146,15 +154,15 @@ export function validateConfig(cfg) {
   return errors;
 }
 
-// Missing login identity only disables DM mentions; the session may still serve legacy rules.
+// Missing login identity only blocks strict mentions; legacy rules still work.
 export function getRuleWarnings(cfg, loginOwnerId) {
-  if (String(loginOwnerId || "").trim() || !cfg.rules.some((r) => Object.hasOwn(r.on, DM_MENTION))) {
-    return [];
-  }
-  return [{
-    code: "dm_mention_missing_user_id",
-    message: "私聊 @我（dm_mention）缺少当前登录账号的 user_id，暂不触发。请扫码登录或导入包含 user_id 的有效凭据。",
-  }];
+  if (String(loginOwnerId || "").trim()) return [];
+  return [[DM_MENTION, "私聊 @我"], [MENTION_KEYWORD, "@我 + 关键词"]]
+    .filter(([kind]) => cfg.rules.some((r) => Object.hasOwn(r.on, kind)))
+    .map(([kind, label]) => ({
+      code: `${kind}_missing_user_id`,
+      message: `${label}（${kind}）缺少当前登录账号的 user_id，暂不触发。请扫码登录或导入包含 user_id 的有效凭据。`,
+    }));
 }
 
 export function defaultCredentialsPath(pluginHome) {

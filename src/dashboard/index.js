@@ -6,6 +6,126 @@
  * `api.restartService`, `api.stopService`).
  * Never reads or displays credential cookie/token values.
  */
+// Keep keys on the editable rows, not on their changing names or positions.
+// The host serializes settings as JSON, so these UI-only keys are never saved.
+const DRAFT_ROW_KEY = Symbol("draftRowKey");
+const DRAFT_AGENT_KEY = Symbol("draftAgentKey");
+const OWNER_KEYWORD_OPTION = "本人 @自己时免关键词";
+
+const TRIGGER_TYPES = new Map([
+  ["command", {
+    label: "指令前缀",
+    help: "消息以设定的指令开头才触发。例如触发值填 /coder，发送「/coder 帮我总结」；/coderx 不匹配。不需要 @；私聊和群聊均可，受触发范围和白名单限制。",
+  }],
+  ["mention", {
+    label: "@我",
+    help: "群聊（含话题群）和私聊均可。按飞书的提及信息判断 @我，也接受推送里的「提及我」（atMe）标记，因此界面没显示 @ 时也可能触发。受触发范围和白名单限制；只想在指定群启用时，请填写会话白名单。",
+  }],
+  ["dm_mention", {
+    label: "仅一对一私聊 @我",
+    help: "仅一对一私聊生效，包括自己给自己发消息；群聊、手打 @名字和未提及的私聊不触发。关键词留空时，真实 @ 当前登录账号即可；填写后，同一条消息须真实 @ 我且正文包含关键词（区分大小写，@ 显示名不算）。白名单可留空；只把触发消息交给 Agent。",
+  }],
+  ["keyword", {
+    label: "关键词",
+    help: "消息正文包含设定的关键词就能触发，区分大小写。例如触发值填「待跟进」，正文含「待跟进」即可。不需要 @；私聊和群聊均可，受触发范围和白名单限制。",
+  }],
+  ["mention_keyword", {
+    label: "@我 + 关键词",
+    help: `默认要求同一条消息真实 @ 当前登录账号，且正文包含所填关键词（区分大小写）。开启「${OWNER_KEYWORD_OPTION}」后，仅当前登录账号本人发的真实 @ 可省略关键词。手打 @名字、仅有提及标记或没有 @ 都不触发。支持私聊和群聊（含话题群）；仍受触发范围和白名单限制，只把触发消息交给 Agent。`,
+  }],
+]);
+
+const ACTIVITY_STATUS = new Map([
+  ["queued", ["排队中", "#f4f4f5", "#52525b"]],
+  ["running", ["处理中", "#dbeafe", "#1e40af"]],
+  ["replied", ["回写成功", "#dcfce7", "#166534"]],
+  ["failed", ["处理失败", "#fee2e2", "#991b1b"]],
+]);
+const CHAT_TYPE_LABEL = new Map([["p2p", "私聊"], ["group", "群聊"], ["topic_group", "话题群"]]);
+const FAILURE_LABEL = new Map([
+  ["agent_missing", "未配置 Agent"],
+  ["agent_start_timeout", "启动 Agent 超时"],
+  ["agent_start_failed", "无法启动 Agent"],
+  ["agent_accept_invalid", "BotMux 未确认接收任务"],
+  ["agent_turn_failed", "Agent 执行失败"],
+  ["agent_turn_interrupted", "Agent 执行被中断"],
+  ["agent_turn_not_found", "未找到 Agent 任务"],
+  ["agent_timeout", "等待 Agent 回复超时"],
+  ["agent_no_response", "Agent 未返回正文"],
+  ["agent_exception", "调用 Agent 时出错"],
+  ["gateway_http", "飞书网关 HTTP"],
+  ["gateway_rejected", "飞书拒绝回写，网关状态码"],
+  ["gateway_timeout", "等待飞书回写结果超时"],
+  ["writeback_error", "未能确认飞书回写成功"],
+]);
+
+function describeActivityFailure(error) {
+  if (!error) return "";
+  const phase = error.stage === "agent" ? "Agent" : error.stage === "edit" ? "原地改写" : "发送消息";
+  const label = FAILURE_LABEL.get(error.code) || "处理失败";
+  return `${phase}：${label}${Number.isInteger(error.status) ? ` ${error.status}` : ""}`;
+}
+
+function renderActivityRow(React, record, badge) {
+  const h = React.createElement;
+  const [label, background, color] = ACTIVITY_STATUS.get(record.status) || ["未知", "#f4f4f5", "#52525b"];
+  const chatType = CHAT_TYPE_LABEL.get(record.chatType) || "会话";
+  const chat = `${chatType} ID：${record.chatId || "未知"}`;
+  const time = new Date(record.matchedAt).toLocaleString();
+  const failure = describeActivityFailure(record.error);
+  const elapsed = (record.finishedAt - record.matchedAt) / 1_000;
+  const duration = Number.isFinite(elapsed) && elapsed >= 0 ? ` · 耗时 ${elapsed.toFixed(1)} 秒` : "";
+  const preview = (title, text) =>
+    h("div", { style: { marginTop: "6px" } },
+      h("strong", null, title),
+      h("div", { style: { background: "#f4f4f5", borderRadius: "6px", padding: "6px 8px", whiteSpace: "pre-wrap" } }, text)
+    );
+  return h(
+    "li",
+    { key: record.id, style: { padding: "8px 0", borderTop: "1px solid #e4e4e7", overflowWrap: "anywhere" } },
+    h(
+      "details",
+      null,
+      h(
+        "summary",
+        { style: { cursor: "pointer", fontSize: "13px" } },
+        h("span", { style: badge(background, color) }, label),
+        " ",
+        h("strong", null, `规则：${record.rule}`),
+        ` · ${chat} · ${time}`,
+        failure ? h("span", { style: { color: "#991b1b" } }, ` · ${failure}`) : null
+      ),
+      h(
+        "div",
+        { style: { margin: "8px 0 0 12px", fontSize: "12px" } },
+        `Agent：${record.agent} · ${record.mode === "edit" ? "原地改写" : "发送新消息"}${duration}`,
+        h("div", null, [
+          record.messageId && `触发消息 ID：${record.messageId}`,
+          record.rootId && `话题消息 ID：${record.rootId}`,
+          record.replyMessageId && `回写消息 ID：${record.replyMessageId}`,
+        ].filter(Boolean).join(" · ")),
+        preview("触发消息", record.messagePreview || "无正文预览"),
+        typeof record.replyPreview === "string"
+          ? preview(record.status === "failed" ? "已回写的占位消息" : "实际回写正文", record.replyPreview)
+          : null
+      )
+    )
+  );
+}
+
+function toEditableSettings(settings) {
+  const editableRows = (rows) => Array.isArray(rows)
+    ? rows.map((row, index) => ({ ...row, [DRAFT_ROW_KEY]: `loaded-${index}` }))
+    : [];
+  const agents = editableRows(settings?.agents);
+  const keyByName = new Map(agents.map((agent) => [agent.name, agent[DRAFT_ROW_KEY]]));
+  const rules = editableRows(settings?.rules).map((rule) => ({
+    ...rule,
+    [DRAFT_AGENT_KEY]: keyByName.get(rule.agent),
+  }));
+  return { ...settings, agents, rules };
+}
+
 export default function UserChannelSettings({ api }) {
   const React = api.react;
   const { useState, useEffect, useCallback, useRef } = React;
@@ -13,6 +133,8 @@ export default function UserChannelSettings({ api }) {
   const [state, setState] = useState(null);
   const [liveStatus, setLiveStatus] = useState(null);
   const [serviceOnline, setServiceOnline] = useState(null);
+  const [activity, setActivity] = useState(null);
+  const [activityFilter, setActivityFilter] = useState("all");
   const [bots, setBots] = useState([]);
   const [error, setError] = useState("");
   const [actionError, setActionError] = useState("");
@@ -24,10 +146,13 @@ export default function UserChannelSettings({ api }) {
   const [testText, setTestText] = useState("/coder 帮我总结上面讨论的结论");
   const [testChat, setTestChat] = useState("");
   const [testChatType, setTestChatType] = useState("");
+  const [testSenderRole, setTestSenderRole] = useState("");
   const [testAtMe, setTestAtMe] = useState(false);
   const [testResult, setTestResult] = useState(null);
 
   const mountedRef = useRef(true);
+  const nextDraftRow = useRef(0);
+  const liveRefreshId = useRef(0);
   useEffect(() => {
     mountedRef.current = true;
     return () => {
@@ -54,20 +179,34 @@ export default function UserChannelSettings({ api }) {
   );
 
   const refreshLiveStatus = useCallback(async () => {
+    const requestId = ++liveRefreshId.current;
+    const isCurrent = () => mountedRef.current && requestId === liveRefreshId.current;
     if (typeof api.serviceFetch !== "function") {
       setServiceOnline(false);
+      setActivity(null);
       return null;
     }
     try {
       const data = await callService("/status");
-      if (!mountedRef.current) return null;
+      if (!isCurrent()) return null;
       setLiveStatus(data);
       setServiceOnline(true);
+      // Browsing telemetry must not block login or service controls.
+      void callService("/activity", { cache: "no-store" })
+        .then((result) => {
+          if (isCurrent()) setActivity({ records: Array.isArray(result?.records) ? result.records : [] });
+        })
+        .catch((err) => {
+          if (isCurrent()) setActivity({ error: err.status === 404
+            ? "当前后台服务版本不支持处理记录，请升级 User Channel。"
+            : "暂时无法加载处理记录，请点击「刷新」重试。" });
+        });
       return data;
     } catch {
-      if (!mountedRef.current) return null;
+      if (!isCurrent()) return null;
       setServiceOnline(false);
       setLiveStatus(null);
+      setActivity(null);
       return null;
     }
   }, [api, callService]);
@@ -75,7 +214,7 @@ export default function UserChannelSettings({ api }) {
   const loadSettings = useCallback(async () => {
     const value = await api.getSettings();
     if (!mountedRef.current) return null;
-    setState(value || {});
+    setState(toEditableSettings(value));
     return value;
   }, [api]);
 
@@ -228,6 +367,7 @@ export default function UserChannelSettings({ api }) {
           text: testText,
           chat: testChat.trim(),
           chatType: testChatType,
+          senderRole: testSenderRole,
           atMe: testAtMe,
         }),
       });
@@ -240,6 +380,7 @@ export default function UserChannelSettings({ api }) {
   const update = (key, val) => setState((prev) => Object.assign({}, prev, { [key]: val }));
   const agents = Array.isArray(state?.agents) ? state.agents : [];
   const rules = Array.isArray(state?.rules) ? state.rules : [];
+  const agentsByKey = new Map(agents.map((agent) => [agent[DRAFT_ROW_KEY], agent]));
 
   const updateAgent = (idx, patch) => {
     setState((prev) => {
@@ -250,12 +391,17 @@ export default function UserChannelSettings({ api }) {
   };
 
   const addAgent = () => {
+    const rowKey = `new-${nextDraftRow.current++}`;
     setState((prev) => {
       const list = Array.isArray(prev?.agents) ? prev.agents.slice() : [];
-      const num = list.length + 1;
+      let num = list.length + 1;
+      let name = num === 1 ? "coder" : `agent_${num}`;
+      const names = new Set(list.map((agent) => agent.name?.trim()));
+      while (names.has(name)) name = `agent_${++num}`;
       const defaultBotId = bots[0]?.id || "";
       list.push({
-        name: num === 1 ? "coder" : `agent_${num}`,
+        [DRAFT_ROW_KEY]: rowKey,
+        name,
         bot_id: defaultBotId,
         working_dir: "",
         model: "",
@@ -284,13 +430,15 @@ export default function UserChannelSettings({ api }) {
   };
 
   const addRule = () => {
+    const rowKey = `new-${nextDraftRow.current++}`;
     setState((prev) => {
       const list = Array.isArray(prev?.rules) ? prev.rules.slice() : [];
-      const firstAgent = Array.isArray(prev?.agents) && prev.agents[0]?.name ? prev.agents[0].name : "";
+      const firstAgent = prev?.agents?.[0];
       const num = list.length + 1;
       list.push({
+        [DRAFT_ROW_KEY]: rowKey,
+        [DRAFT_AGENT_KEY]: firstAgent?.[DRAFT_ROW_KEY],
         name: num === 1 ? "coder-cmd" : `rule-${num}`,
-        agent: firstAgent,
         trigger_kind: "command",
         trigger_value: num === 1 ? "/coder" : `/agent${num}`,
         scope: "self",
@@ -328,15 +476,39 @@ export default function UserChannelSettings({ api }) {
   };
 
   const save = async () => {
+    const unbound = rules.find((rule) => !agentsByKey.has(rule[DRAFT_AGENT_KEY]));
+    if (unbound) {
+      setActionError(`请为规则「${unbound.name || "未命名"}」选择目标 Agent 后再保存。`);
+      return;
+    }
+    if (rules.some((r) => r.trigger_kind === "mention_keyword" && !String(r.trigger_value || "").trim())) {
+      setActionError("请为「@我 + 关键词」规则填写关键词后再保存。");
+      return;
+    }
     setBusy(true);
     setActionError("");
     try {
-      const next = await api.saveSettings(state);
+      // Bind by row identity while editing; serialize the current alias only at save.
+      const next = await api.saveSettings({
+        ...state,
+        rules: rules.map(({ [DRAFT_AGENT_KEY]: key, dm_keyword, owner_skips_keyword, ...rule }) => ({
+          ...rule,
+          agent: agentsByKey.get(key).name,
+          ...(rule.trigger_kind === "dm_mention" && dm_keyword !== undefined ? { dm_keyword } : {}),
+          ...(rule.trigger_kind === "mention_keyword" && owner_skips_keyword !== undefined ? { owner_skips_keyword } : {}),
+        })),
+      });
       const rej = Array.isArray(next?.rejected) ? next.rejected : [];
+      if (next?.saved === false) {
+        setRejected([]);
+        setNote("");
+        setActionError("配置未保存：" + rej.join("；"));
+        return;
+      }
       setRejected(rej);
       const clean = Object.assign({}, next);
       delete clean.rejected;
-      setState(clean);
+      setState(toEditableSettings(clean));
       setNote("已保存 " + new Date().toLocaleTimeString());
       setError("");
       if (serviceOnline) {
@@ -408,11 +580,14 @@ export default function UserChannelSettings({ api }) {
     reason: state.credentials_status?.reason || null,
   };
   const runtime = liveStatus?.runtime || null;
+  const recentActivity = activity?.records || [];
+  const visibleActivity = activityFilter === "failed"
+    ? recentActivity.filter((record) => record.status === "failed")
+    : recentActivity;
   const ruleWarnings = liveStatus?.warnings ?? state.warnings ?? [];
   const login = liveStatus?.login || { status: "idle" };
   const observedChats = Array.isArray(liveStatus?.observedChats) ? liveStatus.observedChats : [];
   const botIdSet = new Set(bots.map((b) => b.id));
-  const agentNames = agents.map((a) => a.name).filter(Boolean);
 
   return React.createElement(
     "div",
@@ -495,6 +670,46 @@ export default function UserChannelSettings({ api }) {
             "最近错误：" + runtime.lastError
           )
         : null
+    ),
+
+    React.createElement(
+      "section",
+      { "aria-label": "最近处理记录", style: { ...panelStyle, color: "#27272a" } },
+      React.createElement(
+        "div",
+        { style: { display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: "8px" } },
+        React.createElement("strong", { style: { fontSize: "14px" } }, "最近处理记录"),
+        React.createElement(
+          "select",
+          {
+            "aria-label": "处理结果筛选",
+            value: activityFilter,
+            onChange: (e) => setActivityFilter(e.target.value),
+            style: { padding: "4px 8px", fontSize: "12px" },
+          },
+          React.createElement("option", { value: "all" }, "全部"),
+          React.createElement("option", { value: "failed" }, "只看失败")
+        )
+      ),
+      React.createElement(
+        "p",
+        { style: hint },
+        "每次命中一条，最新在前，最多 50 条。展开可看消息预览；只保存在本次监听的内存中，重载或重启后清空。"
+      ),
+      visibleActivity.length
+        ? React.createElement(
+            "ul",
+            { style: { listStyle: "none", padding: 0, margin: 0, maxHeight: "460px", overflowY: "auto" } },
+            visibleActivity.map((record) => renderActivityRow(React, record, badge))
+          )
+        : React.createElement(
+            "p",
+            { style: hint },
+            activity?.error || (serviceOnline === false ? "后台服务未运行，暂无记录可查看。"
+              : !activity ? "正在读取记录…"
+                : recentActivity.length ? "最近记录中没有失败。"
+                  : "暂无规则命中记录。")
+          )
     ),
 
     // 2. Built-in Feishu / Lark QR Login Panel
@@ -739,13 +954,14 @@ export default function UserChannelSettings({ api }) {
         React.createElement("strong", { style: { fontSize: "14px" } }, "目标 Agents（选择要唤醒的 Botmux Bot）"),
         React.createElement("button", { type: "button", onClick: addAgent, style: btn }, "+ 新增 Agent")
       ),
+      React.createElement("p", { style: hint }, "别名支持空格、引号、中文等。修改别名后，已关联的规则保存时会同步更新。"),
       agents.length === 0
         ? React.createElement("p", { style: hint }, "尚未配置 Agent。点击「+ 新增 Agent」并选择你已接入 Botmux 的机器人。")
         : null,
       agents.map((ag, idx) =>
         React.createElement(
           "div",
-          { key: `${ag.name || idx}-${idx}`, style: cardStyle },
+          { key: ag[DRAFT_ROW_KEY], style: cardStyle },
           React.createElement(
             "div",
             { style: { display: "grid", gridTemplateColumns: "0.9fr 1.6fr 0.8fr auto", gap: "10px", alignItems: "end" } },
@@ -756,7 +972,7 @@ export default function UserChannelSettings({ api }) {
               React.createElement("input", {
                 type: "text",
                 value: ag.name || "",
-                placeholder: "coder",
+                placeholder: "例如：zhxiqi's cli",
                 onChange: (e) => updateAgent(idx, { name: e.target.value }),
                 style: inputStyle,
               })
@@ -877,7 +1093,7 @@ export default function UserChannelSettings({ api }) {
       rules.map((r, idx) =>
         React.createElement(
           "div",
-          { key: `${r.name || idx}-${idx}`, style: cardStyle },
+          { key: r[DRAFT_ROW_KEY], style: cardStyle },
           React.createElement(
             "div",
             { style: { display: "grid", gridTemplateColumns: "1fr 1fr 0.9fr 1fr auto", gap: "8px", alignItems: "end" } },
@@ -896,26 +1112,20 @@ export default function UserChannelSettings({ api }) {
               "div",
               null,
               React.createElement("label", { style: labelStyle }, "目标 Agent"),
-              agentNames.length > 0
-                ? React.createElement(
-                    "select",
-                    {
-                      value: r.agent || "",
-                      onChange: (e) => updateRule(idx, { agent: e.target.value }),
-                      style: inputStyle,
-                    },
-                    React.createElement("option", { value: "" }, "-- 选择 Agent --"),
-                    agentNames.map((n) => React.createElement("option", { key: n, value: n }, n)),
-                    r.agent && !agentNames.includes(r.agent)
-                      ? React.createElement("option", { value: r.agent }, r.agent)
-                      : null
-                  )
-                : React.createElement("input", {
-                    type: "text",
-                    value: r.agent || "",
-                    onChange: (e) => updateRule(idx, { agent: e.target.value }),
-                    style: inputStyle,
-                  })
+              React.createElement(
+                "select",
+                {
+                  "aria-label": "目标 Agent",
+                  disabled: agents.length === 0,
+                  value: agentsByKey.has(r[DRAFT_AGENT_KEY]) ? r[DRAFT_AGENT_KEY] : "",
+                  onChange: (e) => updateRule(idx, { [DRAFT_AGENT_KEY]: e.target.value }),
+                  style: inputStyle,
+                },
+                React.createElement("option", { value: "" }, agents.length ? "-- 选择 Agent --" : "-- 请先新增 Agent --"),
+                agents.map((agent) =>
+                  React.createElement("option", { key: agent[DRAFT_ROW_KEY], value: agent[DRAFT_ROW_KEY] }, agent.name || "（未命名）")
+                )
+              )
             ),
             React.createElement(
               "div",
@@ -929,29 +1139,44 @@ export default function UserChannelSettings({ api }) {
                     const kind = e.target.value;
                     const scope = kind === "dm_mention" ? "any" : r.trigger_kind === "dm_mention" ? "self" : r.scope;
                     const reply = kind === "dm_mention" ? "send" : r.reply;
-                    updateRule(idx, { trigger_kind: kind, scope, reply });
+                    const resetValue = kind !== r.trigger_kind
+                      && (kind === "mention_keyword" || r.trigger_kind === "mention_keyword");
+                    updateRule(idx, { trigger_kind: kind, scope, reply, ...(resetValue ? { trigger_value: "" } : {}) });
                   },
                   style: inputStyle,
                 },
-                React.createElement("option", { value: "command" }, "command（指令前缀）"),
-                React.createElement("option", { value: "mention" }, "mention（@我）"),
-                React.createElement("option", { value: "dm_mention" }, "dm_mention（仅一对一私聊 @我）"),
-                React.createElement("option", { value: "keyword" }, "keyword（关键词）")
+                Array.from(TRIGGER_TYPES, ([kind, { label }]) =>
+                  React.createElement("option", { key: kind, value: kind }, `${kind}（${label}）`)
+                )
               )
             ),
-            React.createElement(
-              "div",
-              null,
-              React.createElement("label", { style: labelStyle }, "触发值"),
-              React.createElement("input", {
-                type: "text",
-                disabled: ["mention", "dm_mention"].includes(r.trigger_kind),
-                value: ["mention", "dm_mention"].includes(r.trigger_kind) ? "me" : r.trigger_value || "",
-                placeholder: "/coder",
-                onChange: (e) => updateRule(idx, { trigger_value: e.target.value }),
-                style: inputStyle,
-              })
-            ),
+            r.trigger_kind === "dm_mention"
+              ? React.createElement(
+                  "div",
+                  null,
+                  React.createElement("label", { style: labelStyle }, "关键词（可选）"),
+                  React.createElement("input", {
+                    type: "text",
+                    "aria-label": "关键词（可选）",
+                    value: typeof r.dm_keyword === "string" ? r.dm_keyword : "",
+                    placeholder: "留空则只需 @我",
+                    onChange: (e) => updateRule(idx, { dm_keyword: e.target.value }),
+                    style: inputStyle,
+                  })
+                )
+              : React.createElement(
+                  "div",
+                  null,
+                  React.createElement("label", { style: labelStyle }, r.trigger_kind === "mention_keyword" ? "关键词" : "触发值"),
+                  React.createElement("input", {
+                    type: "text",
+                    disabled: r.trigger_kind === "mention",
+                    value: r.trigger_kind === "mention" ? "me" : r.trigger_value || "",
+                    placeholder: r.trigger_kind === "mention_keyword" ? "例如：待跟进" : "/coder",
+                    onChange: (e) => updateRule(idx, { trigger_value: e.target.value }),
+                    style: inputStyle,
+                  })
+                ),
             React.createElement(
               "button",
               { type: "button", onClick: () => removeRule(idx), style: Object.assign({}, btn, { color: "#b91c1c" }) },
@@ -1020,11 +1245,24 @@ export default function UserChannelSettings({ api }) {
               })
             )
           ),
-          r.trigger_kind === "dm_mention" ? React.createElement(
+          r.trigger_kind === "mention_keyword"
+            ? React.createElement(
+                "label",
+                { style: { display: "block", marginTop: "8px", fontSize: "13px", color: "#27272a" } },
+                React.createElement("input", {
+                  type: "checkbox",
+                  "aria-label": OWNER_KEYWORD_OPTION,
+                  checked: r.owner_skips_keyword === true,
+                  onChange: (e) => updateRule(idx, { owner_skips_keyword: e.target.checked }),
+                }),
+                ` ${OWNER_KEYWORD_OPTION}（默认关闭）`
+              )
+            : null,
+          React.createElement(
             "p",
             { style: hint },
-            "一对一私聊中，自己或他人真实 @ 当前登录账号都可触发，包括自己给自己发消息。群聊、手打 @名字和未提及的私聊不触发此规则。白名单可留空；只把触发消息交给 Agent。"
-          ) : null
+            TRIGGER_TYPES.get(r.trigger_kind || "command")?.help
+          )
         )
       )
     ),
@@ -1032,13 +1270,13 @@ export default function UserChannelSettings({ api }) {
     // 6. Recently Observed Chats Helper
     observedChats.length > 0
       ? React.createElement(
-          "div",
-          { style: panelStyle },
+          "section",
+          { "aria-label": "最近活跃会话", style: { ...panelStyle, color: "#27272a" } },
           React.createElement("strong", { style: { fontSize: "14px" } }, "最近活跃会话（一键填入会话白名单）"),
           React.createElement(
             "p",
             { style: hint },
-            "只记录会话元数据，不落盘聊天正文。点击可一键加入第一条规则的会话白名单。"
+            "用当前登录账号只读查询群名，查不到时保留会话 ID。点击「+ 白名单」将 ID 填入第一条规则，保存后生效。"
           ),
           React.createElement(
             "div",
@@ -1051,23 +1289,37 @@ export default function UserChannelSettings({ api }) {
                   style: {
                     display: "inline-flex",
                     alignItems: "center",
-                    gap: "6px",
-                    padding: "4px 8px",
+                    gap: "8px",
+                    padding: "6px 8px",
+                    maxWidth: "100%",
+                    minWidth: 0,
                     border: "1px solid #d4d4d8",
                     borderRadius: "6px",
                     fontSize: "12px",
-                    fontFamily: "monospace",
                     background: "#fafafa",
                   },
                 },
-                React.createElement("span", null, `${{ p2p: "私聊", group: "群聊", topic_group: "话题群" }[c.chatType] || "类型未知"} ${c.chatId} (${c.messageCount})`),
+                React.createElement(
+                  "div",
+                  { style: { minWidth: 0, overflowWrap: "anywhere" } },
+                  React.createElement("strong", null, c.chatName || (
+                    c.chatType === "group" || c.chatType === "topic_group" ? "群名暂未获取" : CHAT_TYPE_LABEL.get(c.chatType) || "类型未知"
+                  )),
+                  React.createElement(
+                    "div",
+                    { style: { marginTop: "2px", color: "#52525b" } },
+                    `${CHAT_TYPE_LABEL.get(c.chatType) || "会话"} · `,
+                    React.createElement("code", null, c.chatId),
+                    ` · ${c.messageCount} 条`
+                  )
+                ),
                 rules.length > 0
                   ? React.createElement(
                       "button",
                       {
                         type: "button",
                         onClick: () => appendChatToRule(0, c.chatId),
-                        style: { fontSize: "11px", padding: "2px 6px", cursor: "pointer" },
+                        style: { flexShrink: 0, fontSize: "11px", padding: "2px 6px", cursor: "pointer" },
                       },
                       "+ 白名单"
                     )
@@ -1113,6 +1365,18 @@ export default function UserChannelSettings({ api }) {
               React.createElement("option", { value: "p2p" }, "模拟一对一私聊"),
               React.createElement("option", { value: "group" }, "模拟群聊"),
               React.createElement("option", { value: "topic_group" }, "模拟话题群")
+            ),
+            React.createElement(
+              "select",
+              {
+                "aria-label": "模拟发送人",
+                value: testSenderRole,
+                onChange: (e) => setTestSenderRole(e.target.value),
+                style: inputStyle,
+              },
+              React.createElement("option", { value: "" }, "默认发送人"),
+              React.createElement("option", { value: "login_owner" }, "当前登录账号本人"),
+              React.createElement("option", { value: "peer" }, "他人")
             ),
             React.createElement(
               "label",

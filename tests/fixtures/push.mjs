@@ -16,6 +16,7 @@ export function pushEntry({
   status = 1,
   atMe = false,
   target,
+  mentionText = "@同事 ",
   text = "请帮我看一下",
   refField = 6,
   indexMention = true,
@@ -27,7 +28,7 @@ export function pushEntry({
     wire.bytesField(1, Buffer.concat([wire.stringField(1, key), wire.bytesField(2, node)]));
   const atNode = target && Buffer.concat([
     wire.varintField(1, wire.TAG_AT),
-    wire.bytesField(3, Buffer.concat([wire.stringField(1, target), wire.stringField(2, "@同事 ")])),
+    wire.bytesField(3, Buffer.concat([wire.stringField(1, target), wire.stringField(2, mentionText)])),
   ]);
   const dictionary = Buffer.concat([...(atNode ? [dict("at-1", atNode)] : []), dict("txt-1", textNode)]);
   const rich = Buffer.concat([
